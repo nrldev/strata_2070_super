@@ -1178,6 +1178,7 @@ pub(crate) mod tests {
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
             table: (0..4).collect(),
             table_dev: Buf::new(0, 16, ()),
+            on_card: std::sync::Arc::new((0..4).map(|_| std::sync::atomic::AtomicBool::new(true)).collect()),
             host: Some(*h),
         })).collect();
         let mut c = ExpertCache {

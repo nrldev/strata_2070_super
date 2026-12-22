@@ -5,6 +5,8 @@ mod common;
 use common::{down, up};
 use rusting_strata::backend::Backend;
 use rusting_strata::cuda::Gpu;
+use rusting_strata::gpu_model::GpuModel;
+use rusting_strata::{gguf::Gguf, model::{Model, State}, tokenizer::Tokenizer};
 
 /// Normal-ish values in about [-1.7, 1.7], another sequence for each seed.
 fn rnd(n: usize, seed: u32) -> Vec<f32> {
@@ -80,4 +82,45 @@ fn qsa_tc_matches_the_kernels_it_replaces() {
         assert!(off * 200 <= all, "{off} of {all} blocks differ");
         assert!(worst < 2e-3, "attention rel err {worst}");
     }
+}
+
+/// Qwen4-35B-A3B (`STRATA_QWEN4`) with top_k lowered to 16 cells, so that a short prompt runs sparse: the logits of a prefill
+/// through these kernels are as near the CPU reference's as through the ones they replace.
+#[test]
+fn qwen4_prefill_through_qsa_tc_matches_cpu() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    unsafe { std::env::set_var("STRATA_KV", "q4") };
+    let file = Gguf::open(&p).unwrap();
+    let mut m = Model::load(&file).unwrap();
+    m.cfg.idx_top_k = 16;
+    let tok = Tokenizer::from_gguf(&file).unwrap();
+    let ids = tok.encode("The quick brown fox jumps over the lazy dog, and the lazy dog sleeps on. Once upon a time, in a small village by the sea, \
+        there lived an old fisherman who counted the ships: one, two, three, four, five,").unwrap();
+    let mut st = State::new(&m.cfg);
+    let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    let ends: Vec<usize> = (20..=ids.len()).collect();
+    let mut errs = vec![];
+    for on in ["0", "1"] {
+        unsafe { std::env::set_var("STRATA_TURING_QSA", on) };
+        let gpu = match Gpu::new(0) {
+            Ok(g) => g,
+            Err(e) if format!("{e}") == "CUDA init" => { eprintln!("SKIP: cuda: {e:#}"); return; }
+            Err(e) => panic!("{e:#}"),
+        };
+        if on == "1" && !gpu.has_qsa_tc(m.cfg.n_head, m.cfg.n_head_kv, m.cfg.head_dim) { eprintln!("SKIP: no Turing tensor cores"); return; }
+        let mut gm = GpuModel::load(&m, Box::new(gpu), 256, 64, 512 << 20, 0).unwrap();
+        gm.short = 0;
+        let mut err = 0f32;
+        for &n in &ends {
+            gm.reset().unwrap();
+            let (got, w) = (gm.prefill(&ids[..n]).unwrap(), &want[n - 1]);
+            let range = w.iter().fold(f32::MIN, |a, &b| a.max(b)) - w.iter().fold(f32::MAX, |a, &b| a.min(b));
+            let diff = got.iter().zip(w).fold(0f32, |a, (x, y)| a.max((x - y).abs())) / range;
+            err += diff / ends.len() as f32;
+        }
+        errs.push(err);
+    }
+    eprintln!("max |dlogit| over the logit range, mean of {} prompt lengths: {:.4} through the masked sweep, {:.4} on tensor cores", ends.len(), errs[0], errs[1]);
+    assert!(errs[1] < 0.1 && errs[1] < 1.25 * errs[0], "{errs:?}");
 }
