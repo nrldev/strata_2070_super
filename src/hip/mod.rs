@@ -2182,7 +2182,7 @@ impl Backend for Gpu {
 
     // The `up` GEMV of a hyper-connection read and `hc_mix_q` in one launch (`hc_up_mix_q8_0`), with the bits of the
     // two: a block owns 32 mixed values of one token and computes the hc * 32 rows of `up` they need.
-    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<bool> {
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64, _avg: u64) -> anyhow::Result<bool> {
         let smem = Self::xq_smem(up.ty, up.cols) + (4 * 32 * hc) as u32;
         if up.ty != GgmlType::Q8_0 || up.cols % 256 != 0 || up.rows != hc * n || n % 32 != 0 || xq == 0 || smem as usize > self.max_smem { return Ok(false); }
         launch!(self, "hc_up_mix_q8_0", cfg(((n / 32) as u32, nt as u32), 256, smem), up.ptr, lo, up.cols as i32, up.scale, xn, out, n as i32, hc as i32, xq, nt as i32);

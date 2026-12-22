@@ -893,19 +893,19 @@ pub trait Backend: Send {
     fn hc_norm_xq(&self, _n: usize) -> bool { false }
     /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
     /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
-    fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
+    /// `avg` (0 where `hc_avg` is false, else 0 or hc * n floats): the running average of the first token's gates to update.
+    fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64, _avg: u64) -> anyhow::Result<bool> { Ok(false) }
+    /// Whether `hc_up_mix_q` runs reads of `up` in one launch and keeps the average of their gates.
+    fn hc_avg(&self, _up: &GpuTensor, _n: usize, _hc: usize) -> bool { false }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;
         if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
         Ok(())
     }
-    /// Whether `hc_guess` is there, for the CPU worker's read-ahead (`cpu_warm`).
-    fn has_hc_guess(&self) -> bool { false }
     /// A guess of an FFN read's result before the layer's mixer ran, into the host words `out` (`cpu_warm::words`): xn holds
-    /// the streams normed with gamma `wa`, `wf` is the gamma of the FFN read and `f` the average of its gates. `fp` (may be
-    /// 0): the average to update with the gate inputs `g`.
-    fn hc_guess(&self, _xn: u64, _wa: u64, _wf: u64, _f: u64, _g: u64, _fp: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hc_guess not implemented", self.name()) }
+    /// the streams normed with gamma `wa`, `wf` is the gamma of the FFN read and `f` the average of its gates (`hc_avg`).
+    fn hc_guess(&self, _xn: u64, _wa: u64, _wf: u64, _f: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hc_guess not implemented", self.name()) }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.

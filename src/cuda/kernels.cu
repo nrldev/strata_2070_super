@@ -5044,10 +5044,8 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
 // gates over the last tokens instead of new ones: xn holds the streams normed for the mixer's read, so that read's gamma
 // `wa` is divided out and the FFN read's `wf` put in. out: words in host memory, the token count and from word 16 on the
 // rows. No fence and no flag: the worker waits until no word holds its reset value.
-// `fp` (may be 0): the average of the layer whose FFN read ran last, updated from the gate inputs `g` it left (token 0).
 // grid = (n / 256 rounded up, tokens), block 256.
-extern "C" __global__ void hc_guess(const float* xn, const float* wa, const float* wf, const float* f, const float* g, float* fp,
-                                    unsigned int* out, int n, int hc) {
+extern "C" __global__ void hc_guess(const float* xn, const float* wa, const float* wf, const float* f, unsigned int* out, int n, int hc) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     float s = 0.0f;
@@ -5057,13 +5055,129 @@ extern "C" __global__ void hc_guess(const float* xn, const float* wa, const floa
         if (a != 0.0f) s += xn[(size_t)t * hc * n + k] / a * wf[k] * f[k];
     }
     out[16 + (size_t)t * n + i] = __float_as_uint(s / (float)hc);
-    if (t != 0) return;
-    if (i == 0) out[0] = gridDim.y;
-    if (fp) for (int c = 0; c < hc; c++) {
-        size_t k = (size_t)c * n + i;
-        fp[k] += 0.1f * (sigmoid(g[k]) - fp[k]);
+    if (t == 0 && i == 0) out[0] = gridDim.y;
+}
+
+#if !STRATA_HIP
+// The two GEMVs of a hyper-connection read for 1 to 4 tokens, fused with the small kernels around them; Q8_0 weights, and
+// the bits of the separate launches (each sum runs in gemvn_q8_0's order). RTX 2070 Super, 8192 streams, rank 256, 2 tokens.
+//
+// hc_down: lo = silu(W x * hsc) for the first `rows` blocks and inj = W2 x for the `rows2` after them, one row and one warp
+// a block. A row is 32 super-blocks and there are few rows, so the loads of 8 super-blocks go out together (gemvn_q8_0: 2).
+// xq: the tokens' int8 rows, then their scales (quant_xq's layout).
+template <int NT>
+__device__ __forceinline__ void hc_down_row(const u8* __restrict__ w, const signed char* __restrict__ xq, int cols, float* v) {
+    int lane = threadIdx.x & 31;
+    const float* xd = (const float*)(xq + (size_t)NT * cols);
+    float acc[NT] = {};
+    int nsb = cols >> 8;
+#pragma unroll 8
+    for (int s = 0; s < nsb; s++) {
+        int lo, hi; float d, m;
+        QI<8>::get(w + (size_t)s * 272, lane, lo, hi, d, m);
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            int2 q = *(const int2*)(xq + t * cols + s * 256 + lane * 8);
+            float dx = xd[t * (cols >> 5) + s * 8 + (lane >> 2)];
+            acc[t] += d * dx * (float)__dp4a(lo, q.x, __dp4a(hi, q.y, 0));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) v[t] = warp_sum(acc[t]);
+}
+extern "C" __global__ void hc_down_q8_0(const u8* w, const u8* w2, const signed char* xq, float* lo, float* inj, int rows, int rows2,
+                                        int cols, int nt, float sc, float sc2, float hsc) {
+    int row = blockIdx.x, r2 = row - rows;
+    if (r2 >= rows2) return;
+    const u8* wr = r2 < 0 ? w + (size_t)row * ROWB(cols, 272) : w2 + (size_t)r2 * ROWB(cols, 272);
+    float v[4];
+    if (nt == 1) hc_down_row<1>(wr, xq, cols, v);
+    else if (nt == 2) hc_down_row<2>(wr, xq, cols, v);
+    else if (nt == 3) hc_down_row<3>(wr, xq, cols, v);
+    else hc_down_row<4>(wr, xq, cols, v);
+    int t = threadIdx.x;
+    if (t >= nt) return;
+    float y = t == 0 ? v[0] : t == 1 ? v[1] : t == 2 ? v[2] : v[3];
+    if (r2 < 0) { y = y * sc; lo[(size_t)t * rows + row] = silu(y * hsc); }
+    else inj[(size_t)t * rows2 + r2] = y * sc2;
+}
+
+// hc_up_mix: g = W lo and then hc_mix_q. A block owns 32 mixed values of every token: rows c * n + i0 .. + 32 of each of
+// the hc (up to 4) streams c, one super-block (256 columns) a row, four rows of a warp in flight at once. The weights
+// are read once for all tokens. avg (may be 0): the running average of token 0's gates (hc_guess's f) to update.
+// grid = n / 32, block 512; shared memory: nt * 288 bytes for lo, then nt * hc * 32 floats.
+template <int NT>
+__device__ __forceinline__ void hc_up_rows(const u8* __restrict__ w, const signed char* sx, float* sg, int n, int i0, int rows, float sc) {
+    int nw = blockDim.x >> 5, lane = threadIdx.x & 31;
+    const float* xd = (const float*)(sx + NT * 256);
+    int2 q[NT]; float dx[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) { q[t] = *(const int2*)(sx + t * 256 + lane * 8); dx[t] = xd[t * 8 + (lane >> 2)]; }
+    for (int r0 = threadIdx.x >> 5; r0 < rows; r0 += 4 * nw) {
+        QR<8> raw[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int r = r0 + k * nw;
+            if (r < rows) raw[k].load(w + ((size_t)(r >> 5) * n + i0 + (r & 31)) * 272, lane);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int r = r0 + k * nw;
+            if (r >= rows) continue;
+            int lo, hi; float d, m;
+            raw[k].dec(lane, lo, hi, d, m);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                float acc = 0.0f;
+                acc += d * dx[t] * (float)__dp4a(lo, q[t].x, __dp4a(hi, q[t].y, 0));
+                acc = warp_sum(acc);
+                if (lane == 0) sg[t * rows + r] = acc * sc;
+            }
+        }
     }
 }
+extern "C" __global__ void hc_up_mix(const u8* w, const float* lo, const float* xn, float* out, signed char* xq, float* avg,
+                                     int n, int hc, int nt, float sc) {
+    extern __shared__ __align__(16) signed char sx[];
+    float* sg = (float*)(sx + nt * 288);
+    int i0 = blockIdx.x * 32, rows = hc * 32, k = threadIdx.x, warp = k >> 5, lane = k & 31;
+    // Thread k's term of the mix: row r of token kt.
+    int kt = k / rows, r = k % rows;
+    size_t at = (size_t)(r >> 5) * n + i0 + (r & 31);
+    float x = 0.0f, f = 0.0f;
+    if (kt < nt) x = xn[(size_t)kt * hc * n + at];
+    if (avg && kt == 0) f = avg[at];
+    if (warp < nt) {
+        const float* l = lo + warp * 256 + lane * 8;
+        quant8(*(const float4*)l, *(const float4*)(l + 4), lane * 8, sx + warp * 256, (float*)(sx + nt * 256) + warp * 8);
+    }
+    __syncthreads();
+    if (nt == 1) hc_up_rows<1>(w, sx, sg, n, i0, rows, sc);
+    else if (nt == 2) hc_up_rows<2>(w, sx, sg, n, i0, rows, sc);
+    else if (nt == 3) hc_up_rows<3>(w, sx, sg, n, i0, rows, sc);
+    else hc_up_rows<4>(w, sx, sg, n, i0, rows, sc);
+    __syncthreads();
+    if (kt < nt) {
+        float g = sigmoid(sg[k]);
+        sg[k] = x * g / (float)hc;
+        if (avg && kt == 0) avg[at] = f + 0.1f * (g - f);
+    }
+    __syncthreads();
+    // Lanes of the first warp: 4 a token, 8 values each, as hc_mix_q.
+    if (k >= 4 * nt) return;
+    int t = k >> 2, i = (k & 3) * 8;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        v[j] = 0.0f;
+        for (int c = 0; c < hc; c++) v[j] += sg[t * rows + c * 32 + i + j];
+    }
+    float4 a = make_float4(v[0], v[1], v[2], v[3]), b = make_float4(v[4], v[5], v[6], v[7]);
+    float* o = out + (size_t)t * n + i0 + i;
+    *(float4*)o = a; *(float4*)(o + 4) = b;
+    quant8(a, b, i0 + i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), (1u << (4 * nt)) - 1);
+}
+#endif
 
 #if STRATA_HIP
 // The Q8_0 `up` GEMV of a hyper-connection read (g = W lo) and then hc_mix_q in one launch, with the bits of the two

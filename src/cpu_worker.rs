@@ -128,7 +128,7 @@ impl CpuWorker {
     /// `new`, with the cache whose misses the worker computes: it can then read them ahead (`cpu_warm`).
     pub fn with_cache(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>, cache: Option<&crate::expert_cache::ExpertCache>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
-        let warm = cache.filter(|_| cpu_warm::max_experts() > 0 && c.hc_n > 0 && gpu.has_hc_guess())
+        let warm = cache.filter(|_| cpu_warm::max_experts() > 0 && c.hc_n > 0)
             .map(|x| (0..=moe_layers.iter().copied().max().unwrap_or(0)).map(|il| x.layer(il).map(|l| l.on_card.clone())).collect::<Vec<_>>());
         let mailbox = || { let b = Mailbox::new(c.n_expert_used, c.n_embd); if warm.is_some() { b.with_guess() } else { b } };
         let layout = mailbox();

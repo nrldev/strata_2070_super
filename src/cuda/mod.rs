@@ -20,11 +20,11 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 105] = [
+pub(crate) const KERNELS: [&str; 107] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
-    "hc_silu", "hc_mix", "hc_write", "hc_guess", "kvc_claim", "kvc_fill", "attn_decode_kvc_256", "attn_decode_gqa_kvc_256", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
+    "hc_silu", "hc_mix", "hc_write", "hc_guess", "hc_down_q8_0", "hc_up_mix", "kvc_claim", "kvc_fill", "attn_decode_kvc_256", "attn_decode_gqa_kvc_256", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
@@ -284,6 +284,9 @@ unsafe impl Send for Graph {}
 /// `--llama-numerics`: quantize activations like llama.cpp's CPU q8_K (one scale per 256) for every integer matmul,
 /// and run attention as its CPU flash attention does (LLAMA_Q8 in kernels.cu).
 pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_some() }
+
+/// The hyper-connection reads run in three launches (`hc_down_q8_0`, `hc_up_mix`) instead of seven. `STRATA_HC_SPLIT=1`: seven.
+static HC_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_HC_SPLIT").is_none() && !llama_numerics());
 
 /// Independent per-side cache modes: `0 = f16`, `1 = q8`, `2 = q4`, `3 = q2`,
 /// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`. The K and V halves may differ.
@@ -2145,7 +2148,11 @@ impl Backend for Gpu {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
 
-    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+    fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
+        if xq != 0 && (1..=4).contains(&nt) && a.ty == GgmlType::Q8_0 && b.ty == a.ty && a.cols == b.cols && a.cols % 2048 == 0 {
+            launch!(self, "hc_down_q8_0", cfg(((a.rows + b.rows) as u32, 1), 32, 0), a.ptr, b.ptr, xq, ya, yb, a.rows as i32, b.rows as i32, a.cols as i32, nt as i32, a.scale, b.scale, sc);
+            return Ok(true);
+        }
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
         if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
@@ -2810,10 +2817,22 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn has_hc_guess(&self) -> bool { true }
-    fn hc_guess(&self, xn: u64, wa: u64, wf: u64, f: u64, g: u64, fp: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
-        launch!(self, "hc_guess", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), xn, wa, wf, f, g, fp, out, n as i32, hc as i32);
+    fn hc_guess(&self, xn: u64, wa: u64, wf: u64, f: u64, out: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "hc_guess", cfg((n.div_ceil(256) as u32, nt as u32), 256, 0), xn, wa, wf, f, out, n as i32, hc as i32);
         Ok(())
+    }
+
+    // The norm then quantizes its output itself: for `hc_down_q8_0` (gemvq2_silu), one launch fewer.
+    fn hc_norm_xq(&self, n: usize) -> bool { *HC_FUSE && n % 32 == 0 }
+
+    fn hc_avg(&self, up: &GpuTensor, n: usize, hc: usize) -> bool {
+        *HC_FUSE && up.ty == GgmlType::Q8_0 && up.cols == 256 && up.rows == hc * n && hc <= 4 && n % 32 == 0
+    }
+
+    fn hc_up_mix_q(&self, up: &GpuTensor, lo: u64, xn: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64, avg: u64) -> anyhow::Result<bool> {
+        if !self.hc_avg(up, n, hc) || nt == 0 || nt > 4 || xq == 0 { return Ok(false); }
+        launch!(self, "hc_up_mix", cfg(((n / 32) as u32, 1), 512, (nt * 288 + 4 * nt * hc * 32) as u32), up.ptr, lo, xn, out, xq, avg, n as i32, hc as i32, nt as i32, up.scale);
+        Ok(true)
     }
 
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {

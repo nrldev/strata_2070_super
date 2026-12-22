@@ -144,12 +144,12 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool, guess: Option<HcGuess> }
+struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool, guess: Option<HcGuess>, avg: u64 }
 
 /// `Backend::hc_guess` in the read before a layer's mixer: the gamma of the layer's FFN read, the average of that read's
-/// gates, the previous layer's average to update (or 0) and the guess area of the layer's mailbox.
+/// gates (which the FFN read updates: `HcAt::avg`) and the guess area of the layer's mailbox.
 #[derive(Clone, Copy)]
-struct HcGuess { wf: u64, f: u64, fp: u64, out: u64 }
+struct HcGuess { wf: u64, f: u64, out: u64 }
 
 enum Mixer {
     Delta {
@@ -1961,7 +1961,9 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::with_cache(m, &*gpu, moe_layers, cache.as_ref())?) } else { None };
+        // The worker's read-ahead takes its guess from the averaged gates of the FFN reads.
+        let avg = layers.iter().filter_map(|l| l.hc.as_ref()).all(|h| gpu.hc_avg(&h[1].up, c.n_embd, c.hc_n));
+        let worker = if !moe_layers.is_empty() { Some(CpuWorker::with_cache(m, &*gpu, moe_layers, cache.as_ref().filter(|_| avg))?) } else { None };
         let hc_avg = match &worker {
             Some(w) if w.layout.guess > 0 => {
                 let b = gpu.zeros::<f32>(range.end * c.hc_n * c.n_embd)?;
@@ -3971,7 +3973,7 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false, guess: None }
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false, guess: None, avg: 0 }
     }
 
     /// `attn_decode_q` of a QSA layer (the `at`-th of `k.layers`) through the KV block cache, from the K/V caches `kv` in host
@@ -4006,8 +4008,7 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let (avg, w) = (self.hc_avg.as_ref()?, worker.filter(|w| w.layout.guess > 0)?);
         if nt > crate::cpu_warm::ROWS || il >= c.n_layer || !c.is_moe_layer(il) { return None; }
-        let f = |il: usize| avg.addr() + (4 * il * c.hc_n * c.n_embd) as u64;
-        Some(HcGuess { wf: ffn.norm.ptr, f: f(il), fp: if il > self.first { f(il - 1) } else { 0 }, out: w.dev + (4 * (il * w.layout.stride + w.layout.guess)) as u64 })
+        Some(HcGuess { wf: ffn.norm.ptr, f: avg.addr() + (4 * il * c.hc_n * c.n_embd) as u64, out: w.dev + (4 * (il * w.layout.stride + w.layout.guess)) as u64 })
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -4042,8 +4043,7 @@ impl<'a> GpuModel<'a> {
                 if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?; }
             }
         }
-        // `hg` still holds the gate inputs of the FFN read before this one.
-        if let Some(q) = &a.guess { g.hc_guess(a.xn, hr.norm.ptr, q.wf, q.f, a.hg, q.fp, q.out, ne, hc, nt)?; }
+        if let Some(q) = &a.guess { g.hc_guess(a.xn, hr.norm.ptr, q.wf, q.f, q.out, ne, hc, nt)?; }
         let mut silu_done = false;
         match &hr.inject {
             Some(inj) if a.gemm => {
@@ -4066,7 +4066,7 @@ impl<'a> GpuModel<'a> {
             None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
-        if a.gemm || !g.hc_up_mix_q(&hr.up, a.lo, a.xn, a.h, ne, hc, nt, a.hq)? {
+        if a.gemm || !g.hc_up_mix_q(&hr.up, a.lo, a.xn, a.h, ne, hc, nt, a.hq, a.avg)? {
             // Pre-quantize multi-token `a.lo` once into unused `a.hq` (written on the next line by hc_mix_q)
             // so gemvn skips redundant per-block quantizations and barriers on `hr.up`.
             if !a.gemm && nt >= 2 && a.hq != 0 && c.hc_rank <= ne && c.hc_rank % 32 == 0
@@ -5534,7 +5534,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 match (&l.post_norm, &l.hc) {
                     (Some(pn), _) => g.rms_norm_q(x, ne, pn.ptr, p("h"), ne, ne, nt, eps, post_hq, p("mix"))?,
-                    (None, Some(hc)) => self.hc_read(&hc[1], x, nt, &ha, Some((p("mix"), false)))?,
+                    (None, Some(hc)) => self.hc_read(&hc[1], x, nt, &HcAt { avg: self.hc_guess_at(il, &hc[1], worker, nt).map_or(0, |q| q.f), ..ha }, Some((p("mix"), false)))?,
                     _ => unreachable!(),
                 }
             }
