@@ -2439,6 +2439,7 @@ fn main() {
     // teardown unloads the shader compiler, including when a command returns an error.
     rusting_strata::deepseek::mat::dev_free();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
+    if let Some(line) = rusting_strata::cpu_warm::report() { say!("{line}"); }
     if let Err(e) = r {
         say!("error: {e:#}");
         if std::env::var_os("STRATA_CALIB_CHILD").is_some() && serve::gpu_dead(&e) {

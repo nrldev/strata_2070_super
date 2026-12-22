@@ -21,6 +21,8 @@ pub struct LayerExperts {
     pub mats: [Mat; 3],
     table: Vec<i32>,
     pub table_dev: Buf,
+    /// `table[e] >= 0` as last sent to the device, for the CPU worker's read-ahead (`cpu_warm`).
+    pub on_card: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
     /// Mapped mode: the device address of each matrix's tensor in the registered model file.
     host: Option<[u64; 3]>,
 }
@@ -51,7 +53,10 @@ fn place_in(layers: &mut [Option<LayerExperts>], pools: &mut [Pool], n_expert: u
 }
 
 fn sync_table_at(layers: &[Option<LayerExperts>], gpu: &dyn Backend, il: usize) -> anyhow::Result<()> {
-    if let Some(lx) = layers[il].as_ref() { gpu.put(&lx.table, &lx.table_dev, 0)?; }
+    if let Some(lx) = layers[il].as_ref() {
+        gpu.put(&lx.table, &lx.table_dev, 0)?;
+        for (f, &t) in lx.on_card.iter().zip(&lx.table) { f.store(t >= 0, std::sync::atomic::Ordering::Relaxed); }
+    }
     Ok(())
 }
 
@@ -341,7 +346,8 @@ impl ExpertCache {
                     // Mapped: slot = expert id, in the file's own layout.
                     let table: Vec<i32> = if mapped { (0..n as i32).collect() } else { vec![-1; n] };
                     let table_dev = { let b = gpu.zeros::<i32>(n)?; gpu.put(&table, &b, 0)?; b };
-                    Some(LayerExperts { pool: *pid, mats: *mats, table, table_dev, host: host.as_ref().map(|h| h[il]) })
+                    let on_card = std::sync::Arc::new((0..n).map(|_| std::sync::atomic::AtomicBool::new(mapped)).collect());
+                    Some(LayerExperts { pool: *pid, mats: *mats, table, table_dev, on_card, host: host.as_ref().map(|h| h[il]) })
                 }
             });
         }
@@ -1065,7 +1071,8 @@ pub(crate) mod tests {
         for (p, (&il, &k)) in layers.iter().zip(slots).enumerate() {
             let mut table = vec![-1; n];
             for e in 0..k { table[e] = e as i32; }
-            ls[il] = Some(LayerExperts { pool: p, mats, table, table_dev: Buf::new(0, 4 * n, ()), host: None });
+            ls[il] = Some(LayerExperts { pool: p, mats, table, table_dev: Buf::new(0, 4 * n, ()),
+            on_card: std::sync::Arc::new((0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()), host: None });
             let owner = (0..k).map(|e| (il, e)).collect();
             pools.push(Pool { buf: Buf::new(at, k * stride, ()), slot_bytes: stride, owner, home: k });
             at += (k * stride) as u64;
@@ -1137,6 +1144,7 @@ pub(crate) mod tests {
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
+            on_card: std::sync::Arc::new((0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect()),
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],

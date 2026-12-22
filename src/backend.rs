@@ -900,6 +900,12 @@ pub trait Backend: Send {
         if xq != 0 { self.quant_xq(out, n, n, nt, xq)?; }
         Ok(())
     }
+    /// Whether `hc_guess` is there, for the CPU worker's read-ahead (`cpu_warm`).
+    fn has_hc_guess(&self) -> bool { false }
+    /// A guess of an FFN read's result before the layer's mixer ran, into the host words `out` (`cpu_warm::words`): xn holds
+    /// the streams normed with gamma `wa`, `wf` is the gamma of the FFN read and `f` the average of its gates. `fp` (may be
+    /// 0): the average to update with the gate inputs `g`.
+    fn hc_guess(&self, _xn: u64, _wa: u64, _wf: u64, _f: u64, _g: u64, _fp: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hc_guess not implemented", self.name()) }
     /// Stream c of r[t] += out[t] * 2 sigmoid(inj[t][c] / hc), for t < nt; `clear`: zero out afterwards.
     fn hc_write(&self, _r: u64, _out: u64, _inj: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// PLE gate (see `Model::ple`): key and query rows of hc * n per token, value rows of n.

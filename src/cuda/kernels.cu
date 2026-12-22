@@ -5039,6 +5039,32 @@ extern "C" __global__ void hc_mix_q(const float* xn, const float* g, float* out,
     quant8(a, c, i, xq + (size_t)t * n, (float*)(xq + (size_t)nt * n) + t * (n / 32), m);
 }
 
+// STRATA_CPU_WARM (cpu_warm.rs): a layer's router input, guessed before its mixer runs, for the CPU worker's read-ahead.
+// It is the layer's FFN read (norm, gates, hc_mix) of the streams as they are now, with the average `f` of the read's
+// gates over the last tokens instead of new ones: xn holds the streams normed for the mixer's read, so that read's gamma
+// `wa` is divided out and the FFN read's `wf` put in. out: words in host memory, the token count and from word 16 on the
+// rows. No fence and no flag: the worker waits until no word holds its reset value.
+// `fp` (may be 0): the average of the layer whose FFN read ran last, updated from the gate inputs `g` it left (token 0).
+// grid = (n / 256 rounded up, tokens), block 256.
+extern "C" __global__ void hc_guess(const float* xn, const float* wa, const float* wf, const float* f, const float* g, float* fp,
+                                    unsigned int* out, int n, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float s = 0.0f;
+    for (int c = 0; c < hc; c++) {
+        size_t k = (size_t)c * n + i;
+        float a = wa[k];
+        if (a != 0.0f) s += xn[(size_t)t * hc * n + k] / a * wf[k] * f[k];
+    }
+    out[16 + (size_t)t * n + i] = __float_as_uint(s / (float)hc);
+    if (t != 0) return;
+    if (i == 0) out[0] = gridDim.y;
+    if (fp) for (int c = 0; c < hc; c++) {
+        size_t k = (size_t)c * n + i;
+        fp[k] += 0.1f * (sigmoid(g[k]) - fp[k]);
+    }
+}
+
 #if STRATA_HIP
 // The Q8_0 `up` GEMV of a hyper-connection read (g = W lo) and then hc_mix_q in one launch, with the bits of the two
 // (HIP: one launch fewer a read). grid = (n / 32, tokens): a block owns 32 mixed values of one token. It quantizes the

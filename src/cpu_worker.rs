@@ -7,6 +7,7 @@
 
 use crate::model::Model;
 use crate::backend::{Backend, Buf, HostSignal};
+use crate::cpu_warm::{self, Warm};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -84,13 +85,18 @@ pub fn tail_skip_report() -> Option<String> {
 }
 
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
-/// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+/// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`. `guess` (0: none): the area
+/// where the GPU puts its guess of the router's input for the read-ahead (`cpu_warm`).
+pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize, pub guess: usize }
 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
         let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16), guess: 0 }
+    }
+
+    fn with_guess(self) -> Mailbox {
+        Mailbox { guess: self.stride, stride: (self.stride + cpu_warm::words(self.n)).next_multiple_of(16), ..self }
     }
 }
 
@@ -117,12 +123,19 @@ pub struct CpuWorker {
 
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
-    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> { Self::with_cache(m, gpu, moe_layers, None) }
+
+    /// `new`, with the cache whose misses the worker computes: it can then read them ahead (`cpu_warm`).
+    pub fn with_cache(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>, cache: Option<&crate::expert_cache::ExpertCache>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
-        let layout = Mailbox::new(c.n_expert_used, c.n_embd);
+        let warm = cache.filter(|_| cpu_warm::max_experts() > 0 && c.hc_n > 0 && gpu.has_hc_guess())
+            .map(|x| (0..=moe_layers.iter().copied().max().unwrap_or(0)).map(|il| x.layer(il).map(|l| l.on_card.clone())).collect::<Vec<_>>());
+        let mailbox = || { let b = Mailbox::new(c.n_expert_used, c.n_embd); if warm.is_some() { b.with_guess() } else { b } };
+        let layout = mailbox();
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
+        if layout.guess > 0 { for &il in &moe_layers { cpu_warm::clear((host as *mut u32).wrapping_add(il * layout.stride + layout.guess), cpu_warm::ROWS * c.n_embd); } }
 
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
@@ -136,7 +149,7 @@ impl CpuWorker {
         let wait_error = Arc::new(Mutex::new(None));
         let (rseq_w, signal_w, error_w) = (route_seq.clone(), route_signal.clone(), wait_error.clone());
         let mp = m as *const Model as usize;
-        let lay = Mailbox::new(c.n_expert_used, c.n_embd);
+        let lay = mailbox();
         let layers = moe_layers.clone();
         // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
@@ -170,6 +183,8 @@ impl CpuWorker {
             let mut multi_hs: Vec<Vec<f32>> = Vec::with_capacity(TMAX);
             let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::with_capacity(TMAX);
             let mut multi_rows: Vec<usize> = Vec::with_capacity(TMAX);
+            let mut warm = warm.and_then(|on_card| Warm::new(m, &moe_layers, on_card, rayon::current_num_threads()));
+            let mut need = Vec::new();
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
             let first_il = moe_layers.first().copied().unwrap_or(0);
@@ -199,9 +214,15 @@ impl CpuWorker {
                             let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
                             skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
                         };
-                        wait_req_hot(seq, req, skip, &st)
+                        match &warm {
+                            Some(w) => wait_req_warm(seq, req, skip, &st, |me, stop| w.work(m, il, at(lay.guess), me, stop)),
+                            None => wait_req_hot(seq, req, skip, &st),
+                        }
                     }) else { return };
-                    if r != seq { continue; }
+                    if r != seq {
+                        if let Some(w) = &mut warm { need.clear(); w.finish(il, at(lay.guess), &mut need, 0, |_| std::ptr::null()); }
+                        continue;
+                    }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                     // acquire fence (no instruction on x86) would not keep them after the REQ load.
                     fence(Ordering::SeqCst);
@@ -287,6 +308,11 @@ impl CpuWorker {
                     unsafe { AtomicU32::from_ptr(at(DONE)) }.store(seq, Ordering::Release);
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if let Some(w) = &mut warm {
+                        need.clear();
+                        need.extend((0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize));
+                        w.finish(il, at(lay.guess), &mut need, nt, |t| at(lay.h + t * n) as *const f32);
+                    }
 
                 }
             }
@@ -512,6 +538,28 @@ fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 +
         } else {
             let t0 = Instant::now();
             while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); }
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// `wait_req_hot` with `work(thread, stop)` on every pool thread until the request comes (2 ms at most, as there).
+fn wait_req_warm(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool,
+                 work: impl Fn(usize, &dyn Fn() -> bool) + Sync) -> Option<u32> {
+    let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
+    let came = || { let r = req(); r == seq || ahead(r) || ahead(skip()) || stop.load(Ordering::Relaxed) };
+    if came() || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
+    let (done, out, t0) = (AtomicBool::new(false), Mutex::new(None), Instant::now());
+    let late = || t0.elapsed() > Duration::from_millis(2);
+    rayon::broadcast(|ctx| {
+        // Thread 0 polls the request between the pages it reads itself; the others watch `done`.
+        if ctx.index() == 0 {
+            work(0, &|| { let c = came(); if c { done.store(true, Ordering::Release); } c || late() });
+            *out.lock().unwrap() = wait_req(seq, &req, &skip, stop);
+            done.store(true, Ordering::Release);
+        } else {
+            work(ctx.index(), &|| done.load(Ordering::Relaxed) || late());
+            while !done.load(Ordering::Acquire) && !late() { std::hint::spin_loop(); }
         }
     });
     out.into_inner().unwrap()

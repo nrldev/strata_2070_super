@@ -144,7 +144,12 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
+struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool, guess: Option<HcGuess> }
+
+/// `Backend::hc_guess` in the read before a layer's mixer: the gamma of the layer's FFN read, the average of that read's
+/// gates, the previous layer's average to update (or 0) and the guess area of the layer's mailbox.
+#[derive(Clone, Copy)]
+struct HcGuess { wf: u64, f: u64, fp: u64, out: u64 }
 
 enum Mixer {
     Delta {
@@ -877,6 +882,8 @@ pub struct GpuModel<'a> {
     hc_pend: std::cell::Cell<u64>,
     /// `hc_write_norm`'s per-token tickets (HC_CNT zeroed u32).
     hc_cnt: Option<Buf>,
+    /// Per layer, the average gates of its FFN read (hc * n floats), for the CPU worker's read-ahead (`cpu_warm`).
+    hc_avg: Option<Buf>,
     /// Time the CPU worker spent computing missed experts (overlaps GPU work).
     pub cpu_time: Duration,
     /// Reusable host buffers for explicit MoE CPU-handoff (avoid per-layer heap allocations).
@@ -1930,7 +1937,15 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        let worker = if !moe_layers.is_empty() { Some(CpuWorker::with_cache(m, &*gpu, moe_layers, cache.as_ref())?) } else { None };
+        let hc_avg = match &worker {
+            Some(w) if w.layout.guess > 0 => {
+                let b = gpu.zeros::<f32>(range.end * c.hc_n * c.n_embd)?;
+                gpu.put(&vec![0.5f32; b.len() / 4], &b, 0)?;
+                Some(b)
+            }
+            _ => None,
+        };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -1985,7 +2000,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, hc_avg, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3915,7 +3930,16 @@ impl<'a> GpuModel<'a> {
 
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
-        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false, guess: None }
+    }
+
+    /// Where the read before layer `il`'s mixer sends its guess of the router's input, if the worker takes one.
+    fn hc_guess_at(&self, il: usize, ffn: &HcRead, worker: Option<&CpuWorker>, nt: usize) -> Option<HcGuess> {
+        let c = &self.m.cfg;
+        let (avg, w) = (self.hc_avg.as_ref()?, worker.filter(|w| w.layout.guess > 0)?);
+        if nt > crate::cpu_warm::ROWS || il >= c.n_layer || !c.is_moe_layer(il) { return None; }
+        let f = |il: usize| avg.addr() + (4 * il * c.hc_n * c.n_embd) as u64;
+        Some(HcGuess { wf: ffn.norm.ptr, f: f(il), fp: if il > self.first { f(il - 1) } else { 0 }, out: w.dev + (4 * (il * w.layout.stride + w.layout.guess)) as u64 })
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -3950,6 +3974,8 @@ impl<'a> GpuModel<'a> {
                 if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?; }
             }
         }
+        // `hg` still holds the gate inputs of the FFN read before this one.
+        if let Some(q) = &a.guess { g.hc_guess(a.xn, hr.norm.ptr, q.wf, q.f, a.hg, q.fp, q.out, ne, hc, nt)?; }
         let mut silu_done = false;
         match &hr.inject {
             Some(inj) if a.gemm => {
@@ -5195,7 +5221,7 @@ impl<'a> GpuModel<'a> {
             } else {
                 match (&l.attn_norm, &l.hc) {
                     (Some(an), _) => g.rms_norm_q(x, ne, an.ptr, p("h"), ne, ne, nt, eps, if mixer_gemm || dense.is_some() { 0 } else { p("hq") }, res)?,
-                    (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &ha, pre)?,
+                    (None, Some(hc)) => self.hc_read(&hc[0], x, nt, &HcAt { guess: self.hc_guess_at(il, &hc[1], worker, nt), ..ha }, pre)?,
                     _ => unreachable!(),
                 }
             }

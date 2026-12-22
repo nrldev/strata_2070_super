@@ -4795,6 +4795,62 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
     }
 }
 
+/// Parts a routed expert's rows are cut into when each pool thread owns the same part of every expert
+/// (`STRATA_CPU_WARM`, see `cpu_warm`): the thread that read a part ahead then computes it from its own L2.
+/// 0: row chunks from one counter.
+pub(crate) fn home_parts() -> usize {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::cpu_warm::max_experts() > 0);
+    if *ON && rayon::current_thread_index().is_some() { rayon::current_num_threads() } else { 0 }
+}
+
+/// Rows of part `i` of `parts` over `rows` rows, in whole row pairs (the kernels take two rows a call).
+pub(crate) fn part_rows(rows: usize, parts: usize, i: usize) -> std::ops::Range<usize> {
+    let at = |i: usize| if i >= parts { rows } else { rows / 2 * i / parts * 2 };
+    at(i)..at(i + 1)
+}
+
+/// The next part nobody took: the calling thread's own part of each expert in turn, then the parts of the others.
+fn claim_part(taken: &[std::sync::atomic::AtomicBool], cursor: &mut usize, experts: usize, parts: usize, me: usize) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    while *cursor < experts * parts {
+        let (e, p) = (*cursor % experts, (me + *cursor / experts) % parts);
+        *cursor += 1;
+        let t = &taken[e * parts + p];
+        if !t.load(Relaxed) && !t.swap(true, Relaxed) { return Some((e, p)); }
+    }
+    None
+}
+
+/// `claim_part` over the experts whose gate/up is done (`ready` is not `usize::MAX`), waiting for the others: own parts
+/// first; another thread's part only once no expert is pending.
+fn claim_ready_part(ready: &[std::sync::atomic::AtomicUsize], taken: &[std::sync::atomic::AtomicBool], parts: usize, me: usize) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let mut spins = 0u32;
+    loop {
+        let mut pending = false;
+        for (e, r) in ready.iter().enumerate() {
+            let t = &taken[e * parts + me];
+            if t.load(Relaxed) { continue; }
+            if r.load(Acquire) == usize::MAX { pending = true; continue; }
+            if !t.swap(true, Relaxed) { return Some((e, me)); }
+        }
+        if !pending {
+            for d in 1..parts {
+                for (e, r) in ready.iter().enumerate() {
+                    let p = (me + d) % parts;
+                    let t = &taken[e * parts + p];
+                    if t.load(Relaxed) { continue; }
+                    if r.load(Acquire) == usize::MAX { pending = true; continue; }
+                    if !t.swap(true, Relaxed) { return Some((e, p)); }
+                }
+            }
+            if !pending { return None; }
+        }
+        spins += 1;
+        if spins < 4096 { std::hint::spin_loop() } else { std::thread::yield_now() }
+    }
+}
+
 /// Run `f` on the pool threads that come for it. `rayon::broadcast` waits until every pool thread has run it, so one
 /// thread without a core (all logical CPUs in the pool, the thread driving the GPU spinning beside them) stalls the
 /// whole layer for a time slice; here the threads that come take the work and a late one finds none left.
@@ -4852,7 +4908,10 @@ impl DecodeExpertScratch {
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
         let (gu_rows, down_rows) = (128usize, 128usize);
-        let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
+        let home = home_parts();
+        let (ga, da) = if home > 0 { (home, home) } else { ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows)) };
+        let taken: Vec<std::sync::atomic::AtomicBool> = (0..2 * k * home).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let (taken_a, taken_d) = taken.split_at(k * home);
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
         self.output.resize(self.output.len().max(k * ne), 0.0);
@@ -4876,14 +4935,20 @@ impl DecodeExpertScratch {
         let use_q4k_down = down.ty == GgmlType::Q4K && uses_avx2_dot(dd, avx2::dot_q4k);
         on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
+            let me = rayon::current_thread_index().unwrap_or(0);
+            let mut at_part = 0;
             loop {
-                let i = next_a.fetch_add(1, Relaxed);
-                if i >= k * ga { break; }
-                let (j, ch) = (i / ga, i % ga);
+                let (j, ch) = if home > 0 {
+                    let Some(p) = claim_part(taken_a, &mut at_part, k, home, me) else { break };
+                    p
+                } else {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= k * ga { break; }
+                    (i / ga, i % ga)
+                };
                 let e = sel[j].0;
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-                let r_start = ch * gu_rows;
-                let r_end = ((ch + 1) * gu_rows).min(2 * ff);
+                let std::ops::Range { start: r_start, end: r_end } = if home > 0 { part_rows(2 * ff, home, ch) } else { ch * gu_rows..((ch + 1) * gu_rows).min(2 * ff) };
                 #[cfg(target_feature = "avx2")]
                 if let Some(xqp) = xq_iq4xs {
                     let mut r = r_start;
@@ -4933,11 +4998,10 @@ impl DecodeExpertScratch {
                 }
             }
             let mut cursor = 0;
-            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((j, ch)) = if home > 0 { claim_ready_part(down_chunks, taken_d, home, me) } else { claim_down(down_chunks, &mut cursor, da) } {
                 let de = down.expert(sel[j].0, n);
                 let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
-                let r_start = ch * down_rows;
-                let r_end = ((ch + 1) * down_rows).min(ne);
+                let std::ops::Range { start: r_start, end: r_end } = if home > 0 { part_rows(ne, home, ch) } else { ch * down_rows..((ch + 1) * down_rows).min(ne) };
                 #[cfg(target_feature = "avx2")]
                 if use_q4k_down {
                     let mut r = r_start;
@@ -5192,7 +5256,10 @@ impl MultiExpertScratch {
 
         let ch_gu: usize = if hs.len() <= 4 { 128 } else { 32 };
         let ch_dn: usize = if hs.len() <= 4 { 128 } else { 32 };
-        let (ga, da) = ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn));
+        let home = if hs.len() <= 4 { home_parts() } else { 0 };
+        let (ga, da) = if home > 0 { (home, home) } else { ((2 * ff).div_ceil(ch_gu), ne.div_ceil(ch_dn)) };
+        let taken: Vec<std::sync::atomic::AtomicBool> = (0..2 * ng * home).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let (taken_a, taken_d) = taken.split_at(ng * home);
         let act_blocks = ff.div_ceil(256);
 
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
@@ -5215,15 +5282,21 @@ impl MultiExpertScratch {
 
         on_pool(|| {
             let (tp, dp, aq) = (tp, dp, aq);
+            let me = rayon::current_thread_index().unwrap_or(0);
+            let mut at_part = 0;
             loop {
-                let i = next_a.fetch_add(1, Relaxed);
-                if i >= ng * ga { break; }
-                let (gi, ch) = (i / ga, i % ga);
+                let (gi, ch) = if home > 0 {
+                    let Some(p) = claim_part(taken_a, &mut at_part, ng, home, me) else { break };
+                    p
+                } else {
+                    let i = next_a.fetch_add(1, Relaxed);
+                    if i >= ng * ga { break; }
+                    (i / ga, i % ga)
+                };
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
                 let gtoks = &toks_flat[at..at + gl];
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-                let r_start = ch * ch_gu;
-                let r_end = ((ch + 1) * ch_gu).min(2 * ff);
+                let std::ops::Range { start: r_start, end: r_end } = if home > 0 { part_rows(2 * ff, home, ch) } else { ch * ch_gu..((ch + 1) * ch_gu).min(2 * ff) };
 
                 #[cfg(target_feature = "avx2")]
                 if use_iq4xs && gl <= 4 {
@@ -5316,12 +5389,11 @@ impl MultiExpertScratch {
                 }
             }
             let mut cursor = 0;
-            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((gi, ch)) = if home > 0 { claim_ready_part(down_chunks, taken_d, home, me) } else { claim_down(down_chunks, &mut cursor, da) } {
                 let (e, at, gl) = (g_exp[gi], g_start[gi], g_len[gi]);
                 let de = down.expert(e, n);
                 let act = unsafe { std::slice::from_raw_parts(aq.0.add(at * act_blocks), gl * act_blocks) };
-                let r_start = ch * ch_dn;
-                let r_end = ((ch + 1) * ch_dn).min(ne);
+                let std::ops::Range { start: r_start, end: r_end } = if home > 0 { part_rows(ne, home, ch) } else { ch * ch_dn..((ch + 1) * ch_dn).min(ne) };
 
                 #[cfg(target_feature = "avx2")]
                 if use_q4k_down && gl <= 4 {
