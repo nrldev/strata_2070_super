@@ -1256,7 +1256,7 @@ impl Gpu {
                 wd, xq, nd as i32, pb as i32, ks as i32, slot + (GEMMD_SPLIT_ROWS / 128 * 4) as u64, slot, y, y_stride as i32, rows as i32, cols as i32, act, w_scale);
             return Ok(());
         }
-        if self.turing_i8 && ty == GgmlType::Q8_0 && tiles == 0 && xrow == 0 && !sm && !batched && cols % 256 == 0 {
+        if self.turing_i8 && ty == GgmlType::Q8_0 && tiles == 0 && xrow == 0 && !sm && !batched && cols % 256 == 0 && y_stride % 2 == 0 && y % 8 == 0 {  // it writes pairs of floats
             let mut pl = self.planar.lock().unwrap();
             let need = rows * cols / 8 * 9;
             if pl.as_ref().is_none_or(|b| b.len() < need) {

@@ -1952,9 +1952,9 @@ fn int8_gemm_dense_matches_reference() {
             for cols in [256, 640, 2048, 2560] {
                 if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
                 // 42 rows take the sm-sized tile (gemmis_*), 3600 the dense one (gemmi_*: 57 x 2 blocks >= 112);
-                // 130 positions are a full 128-position tile and a partial one. 8193 rows leave Turing's gemm_i8 one row in
-                // its last block.
-                for (rows, m) in [(42, 130), (3600, 130), (8193, 257)] {
+                // 130 positions are a full 128-position tile and a partial one. 8194 rows leave Turing's gemm_i8 two rows in
+                // its last block, and it does not take the odd stride of 8193.
+                for (rows, m) in [(42, 130), (3600, 130), (8194, 257), (8193, 5)] {
                     let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32 + 7);
                     let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
                     let b = gpu.alloc(t.data.len()).unwrap();
@@ -1963,13 +1963,12 @@ fn int8_gemm_dense_matches_reference() {
                     let xm = xs(m * cols);
                     let (dxm, dym) = (up(gpu, &xm), gpu.zeros::<f32>(m * rows).unwrap());
                     gpu.gemm_dense(&dt, m, dxm.addr(), cols, dym.addr(), rows, 0).unwrap();
+                    let seen: Vec<_> = xm.chunks(cols).map(|x| as_seen(ty, x)).collect();
                     let mut wr = vec![0f32; cols];
                     let mut want = vec![0f32; m * rows];
                     for r in 0..rows {
                         t.row(r, &mut wr);
-                        for (i, xv) in xm.chunks(cols).enumerate() {
-                            want[i * rows + r] = wr.iter().zip(as_seen(ty, xv)).map(|(a, b)| a * b).sum();
-                        }
+                        for (i, xv) in seen.iter().enumerate() { want[i * rows + r] = wr.iter().zip(xv).map(|(a, b)| a * b).sum(); }
                     }
                     let e = rel_l2(&down::<f32>(gpu, &dym), &want);
                     assert!(e <= 1e-4, "{bk} {} cols {cols} rows {rows}: int8 gemm rel err {e}", ty.name());
