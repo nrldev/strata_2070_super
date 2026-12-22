@@ -20,11 +20,11 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 101] = [
+pub(crate) const KERNELS: [&str; 105] = [
     "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
-    "hc_silu", "hc_mix", "hc_write", "hc_guess", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
+    "hc_silu", "hc_mix", "hc_write", "hc_guess", "kvc_claim", "kvc_fill", "attn_decode_kvc_256", "attn_decode_gqa_kvc_256", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
     "ink_mix", "ink_ctrl_gate", "ink_ctrl_out", "ink_ctrl_gate_b", "ink_ctrl_out_b", "ink_conv", "ink_conv_batch", "ink_clip", "ink_attn", "ink_attn_128", "ink_attn_128_g3", "ink_attn_128_q4", "ink_attn_128_q5", "ink_attn_merge", "ink_attn_merge_ws",
     "ink_attn_prefill_32", "ink_attn_prefill_64", "ink_attn_prefill_128", "ink_attn_prefill_128_old", "ink_attn_prefill_128_kp", "ink_attn_prefill_128_kp16", "ink_attn_prefill_128_tc", "ink_attn_prefill_128_wm", "ink_attn_prefill_sh_32", "ink_attn_prefill_sh_64", "ink_attn_prefill_sh_128", "ink_ffn_sum", "ink_ffn_sum_mb", "ink_slots", "ink_route", "attn_sel", "mla_attn", "mla_attn_tc", "mla_combine", "idx_score", "idx_score_dec", "vit_attn", "vit_norm", "vit_bias", "vit_rope", "vit_attn_tc_80", "vit_attn_tc_128",
 ];
@@ -1399,7 +1399,7 @@ impl Gpu {
     }
 
     /// attn_decode_gq; attn_merge also writes `out` quantized into xq when not null.
-    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize, kvc: Option<(u64, u64)>) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
@@ -1407,6 +1407,13 @@ impl Gpu {
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
+        if let Some((kcc, vcc)) = kvc {
+            anyhow::ensure!(hd == 256, "KV block cache: head_dim {hd}");
+            let c = |blocks: usize, splits: usize| cfg((blocks as u32, splits as u32), 256, (8 * hd * 4) as u32);
+            if gq_min != 0 { launch!(self, "attn_decode_kvc_256", c(nh * nt, ns1), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt, kcc, vcc); }
+            if gq_min != i32::MAX { launch!(self, "attn_decode_gqa_kvc_256", c(nh / g * nt, ns), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt, kcc, vcc); }
+            return self.attn_merge(part, qg, out, nh, hd, ns, nt, step, ns1, gq_min, xq, sink);
+        }
         if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
@@ -1415,6 +1422,11 @@ impl Gpu {
         let g4 = cp && g == 4 && hd == 128;
         let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
         if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        self.attn_merge(part, qg, out, nh, hd, ns, nt, step, ns1, gq_min, xq, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_merge(&self, part: u64, qg: u64, out: u64, nh: usize, hd: usize, ns: usize, nt: usize, step: u64, ns1: usize, gq_min: i32, xq: u64, sink: u64) -> anyhow::Result<()> {
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(())
     }
@@ -2327,7 +2339,7 @@ impl Backend for Gpu {
     }
 
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
-        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits, None)
     }
 
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
@@ -2839,12 +2851,27 @@ impl Backend for Gpu {
     /// (ATT_SPLITS_1 splits), from it on one block serves all query heads of a KV head (ATT_SPLITS splits). Both
     /// kernels are launched (only one when gq_min is 0 or i32::MAX); the step decides which one works.
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1)
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS_1, None)
     }
 
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if llama_numerics() { 0 } else { xq };
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1)?;
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS_1, None)?;
+        Ok(xq)
+    }
+
+    fn has_kvc(&self, hd: usize) -> bool { hd == 256 && !llama_numerics() }
+    fn kvc_claim(&self, sel: u64, sst: usize, nt: usize, step: u64, st: u64, slots: usize, todo: u64) -> anyhow::Result<()> {
+        launch!(self, "kvc_claim", cfg((1, 1), 512, 0), sel, sst as i32, nt as i32, step, st, slots as i32, todo);
+        Ok(())
+    }
+    fn kvc_fill(&self, todo: u64, kh: u64, vh: u64, kcc: u64, vcc: u64, bb: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(bb % 16 == 0, "kvc_fill: blocks of {bb} bytes");
+        launch!(self, "kvc_fill", cfg((32, 1), 256, 0), todo, kh, vh, kcc, vcc, bb as i32);
+        Ok(())
+    }
+    fn attn_decode_kvc(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, kcc: u64, vcc: u64) -> anyhow::Result<u64> {
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, 0, 0, 0, ATT_SPLITS_1, Some((kcc, vcc)))?;
         Ok(xq)
     }
 

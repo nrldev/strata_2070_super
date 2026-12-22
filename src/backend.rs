@@ -919,6 +919,15 @@ pub trait Backend: Send {
     fn attn_decode(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize) -> anyhow::Result<()> {
         self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, att_gqa_min(), nt, 0, 0)
     }
+    /// Whether the KV block cache of decode (`kvc_claim`, `kvc_fill`, `attn_decode_kvc`) is there for this head size.
+    fn has_kvc(&self, _hd: usize) -> bool { false }
+    /// Turn the `nt` rows of cell lists at `sel` into lists over a layer's block cache of `slots` blocks (state `st`,
+    /// `2 * slots + 4` words, zeroed: empty), and list the blocks to copy into it at `todo` (1 + 2 * 512 a row ints).
+    fn kvc_claim(&self, _sel: u64, _sst: usize, _nt: usize, _step: u64, _st: u64, _slots: usize, _todo: u64) -> anyhow::Result<()> { anyhow::bail!("{}: no KV block cache", self.name()) }
+    /// Copy the blocks of `todo` (`bb` bytes of K and of V each) from the K/V caches in host memory into the block cache.
+    fn kvc_fill(&self, _todo: u64, _kh: u64, _vh: u64, _kcc: u64, _vcc: u64, _bb: usize) -> anyhow::Result<()> { anyhow::bail!("{}: no KV block cache", self.name()) }
+    /// `attn_decode_q` over lists from `kvc_claim`, with the block cache at `kcc` and `vcc`.
+    fn attn_decode_kvc(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _gq_min: i32, _nt: usize, _xq: u64, _sel: u64, _sst: usize, _kcc: u64, _vcc: u64) -> anyhow::Result<u64> { anyhow::bail!("{}: no KV block cache", self.name()) }
     /// `attn_decode_gq`, also writing `out` quantized for `gemvq` into `xq` where supported; returns the xq to use (0: none).
     /// `sel` not 0: QSA cell lists from `qsa_select` (rows of `sst` ints per token). `sink` (0 = none): per-head
     /// attention-sink logits. `win` (0 = none): sliding-window width.

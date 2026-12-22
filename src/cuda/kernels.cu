@@ -7316,9 +7316,10 @@ __device__ void attn_decode_llama(const float* q, const u16* kc, const u16* vc, 
 // KV1: one chunk buffer, whose K and V halves each lane refills with the next chunk as soon as it has read them
 // into registers.
 // sel (QSA): when not null and sel[0] >= 0, the block attends to the sel[0] cells sel[1 ..] instead of 0 ..= step[0].
-template <int PER, int G, bool CP = false, bool KV1 = false>
+// KVC: a negative cell c of sel is row ~c of the caches kcc and vcc (kvc_claim).
+template <int PER, int G, bool CP = false, bool KV1 = false, bool KVC = false>
 __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, float* part, const int* step,
-                              const int* sel, int nh, int nkv, float scale, int bx, int win) {
+                              const int* sel, int nh, int nkv, float scale, int bx, int win, const u16* kcc = nullptr, const u16* vcc = nullptr) {
     constexpr int hd = PER * 32, C = 32, J = C / 8;  // positions per chunk, per warp
 #if LLAMA_Q8
     return attn_decode_llama<hd, G>(q, kc, vc, part, step, sel, nh, nkv, scale, bx, win);
@@ -7393,8 +7394,11 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
                 ldh_raw<PER>(sk, kr[j]);
                 if constexpr (!KV1) ldh_raw<PER>(sk + C * hd, vr[j]);
             } else {
-                size_t r = ((size_t)cell(min(t, p1 - 1)) * nkv + g) * hd + lane * PER;
-                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]); ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr[j]);
+                int ci = cell(min(t, p1 - 1));
+                const u16 *k1 = kc, *v1 = vc;
+                if constexpr (KVC) if (ci < 0) { ci = ~ci; k1 = kcc; v1 = vcc; }
+                size_t r = ((size_t)ci * nkv + g) * hd + lane * PER;
+                ldkv<K_MODE, PER, TQ_KBITS>(k1, r, hd, kr[j]); ldkv<V_MODE, PER, TQ_VBITS>(v1, r, hd, vr[j]);
             }
             for (int d = 0; d < PER / 2; d++) if (t >= p1) kr[j][d] = vr[j][d] = 0;
         }
@@ -7534,6 +7538,94 @@ extern "C" __global__ void __launch_bounds__(256, 3) attn_decode_gqa4_128(ATT_AR
     constexpr int PER = 4; ATT_TOK
     if (step[0] + 1 < gq_min) return;
     if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
+}
+
+// ---- KV block cache of decode (STRATA_KVC) ----
+// With the K/V cache in host memory (--kv-host), the attention of a QSA layer reads its selected blocks of 4 positions
+// over PCIe, mostly the same ones as the step before. These kernels keep the last ones read in VRAM, in the buffers
+// prefill stages a layer's cache through, which decode leaves idle: `slots` blocks a layer, 4-way set associative, the
+// least recently used one out. Only blocks whose rows all come before the step's first row are kept: later rows are
+// written again after a rejected draft. GpuModel::kvc_sync clears the state when earlier rows may have changed.
+// st: block + 1 of each slot (0: free), the step of its last use, then the step count.
+//
+// kvc_claim, grid = 1, block = 512 (the most blocks a row selects): turns the nt rows of qsa_select's cell lists into
+// lists for the KVC kernels below, where cell c of a cached block is ~(row in the cache). A block that is not cached
+// takes a slot no row of this step uses, if its set has one, and goes on the list todo = [n, (block, slot)...] for
+// kvc_fill. A dense row (count -1) becomes the list of all its cells. Rows go one after another, so that a block two
+// rows select takes one slot.
+extern "C" __global__ void __launch_bounds__(512) kvc_claim(int* sel, int sst, int nt, const int* step, unsigned* st, int slots, int* todo) {
+    __shared__ unsigned snow;
+    __shared__ int sn;
+    int tid = threadIdx.x, p0 = step[0], sets = slots / 4;
+    unsigned* mark = st + slots;
+    if (tid == 0) { snow = ++st[2 * slots]; sn = 0; }
+    __syncthreads();
+    unsigned now = snow;
+    for (int t = 0; t < nt; t++, sel += sst) {
+        int nc = sel[0], b = 0, slot = -1, set = 0;
+        bool dense = nc < 0, claim = false;
+        if (dense) nc = step[2 * t] + 1;
+        int nb = nc / 4;
+        __syncthreads();
+        if (tid < nb) {
+            b = dense ? tid : sel[1 + 4 * tid] / 4;
+            if (4 * b + 3 < p0) {
+                set = b % sets;
+                uint4 g = ((const uint4*)st)[set];
+                unsigned v = b + 1;
+                int w = g.x == v ? 0 : g.y == v ? 1 : g.z == v ? 2 : g.w == v ? 3 : -1;
+                if (w >= 0) { slot = 4 * set + w; mark[slot] = now; } else claim = true;
+            }
+        }
+        __syncthreads();
+        while (claim) {
+            const volatile unsigned* m = mark + 4 * set;
+            unsigned old = m[0];
+            int w = 0;
+            for (int i = 1; i < 4; i++) { unsigned x = m[i]; if (x < old) { old = x; w = i; } }
+            if (old == now) break;  // the whole set serves this step
+            if (atomicCAS(mark + 4 * set + w, old, now) != old) continue;
+            slot = 4 * set + w;
+            st[slot] = b + 1;
+            int i = atomicAdd(&sn, 1);
+            todo[1 + 2 * i] = b; todo[2 + 2 * i] = slot;
+            claim = false;
+        }
+        if (tid < nb) for (int m = 0; m < 4; m++) sel[1 + 4 * tid + m] = slot >= 0 ? ~(4 * slot + m) : 4 * b + m;
+        if (dense) {
+            for (int i = 4 * nb + tid; i < nc; i += blockDim.x) sel[1 + i] = i;
+            if (tid == 0) sel[0] = nc;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) todo[0] = sn;
+}
+
+// The blocks of todo, `bb` bytes (a multiple of 16) of K and as many of V each, from the host caches to their slots.
+extern "C" __global__ void kvc_fill(const int* todo, const uint4* kh, const uint4* vh, uint4* kcc, uint4* vcc, int bb) {
+    int u = bb / 16, n = todo[0] * 2 * u;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        int e = i / (2 * u), o = i % (2 * u), b = todo[1 + 2 * e], s = todo[2 + 2 * e];
+        if (o < u) kcc[(size_t)s * u + o] = kh[(size_t)b * u + o];
+        else vcc[(size_t)s * u + o - u] = vh[(size_t)b * u + o - u];
+    }
+}
+
+// attn_decode_256 and attn_decode_gqa_256 over kvc_claim's lists.
+#define ATT_RUN_KVC(G) attn_decode_t<8, G, false, false, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win, kcc, vcc)
+extern "C" __global__ void attn_decode_kvc_256(ATT_ARGS, const u16* kcc, const u16* vcc) {
+    ATT_TOK
+    if (step[0] + 1 < gq_min) ATT_RUN_KVC(1);
+}
+extern "C" __global__ void attn_decode_gqa_kvc_256(ATT_ARGS, const u16* kcc, const u16* vcc) {
+    ATT_TOK
+    if (step[0] + 1 < gq_min) return;
+    switch (nh * nt / gridDim.x) {
+        case 1: ATT_RUN_KVC(1); break;
+        case 2: ATT_RUN_KVC(2); break;
+        case 4: ATT_RUN_KVC(4); break;
+        case 8: ATT_RUN_KVC(8); break;
+    }
 }
 
 // grid = query heads: out = (sum of split partials) / (sum of split sums) * sigmoid(gate), gate skipped when qg is null. Split 0 is never empty.

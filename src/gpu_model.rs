@@ -172,6 +172,15 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 /// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`), prefill masks (rows of `mw` words).
 struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
+/// Cache of the K/V blocks decode reads from host memory (`STRATA_KVC=1`, kernels `kvc_*`), in the staging buffers of
+/// `kv_stage`: `slots` blocks for each of the QSA layers in `layers`. `state`: `Kvc::words` words a layer. `from`: the first
+/// position of the last forward that used it; the blocks it holds are rows before that. usize::MAX: they may be stale.
+struct Kvc { layers: Vec<usize>, slots: usize, state: Buf, todo: Buf, from: std::cell::Cell<usize>, check: std::cell::Cell<(u64, u64)> }
+
+impl Kvc {
+    fn words(slots: usize) -> usize { 2 * slots + 4 }
+}
+
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
 const QSA_POOL: usize = 4;
 const QSA_D: usize = 128;
@@ -788,6 +797,7 @@ pub struct GpuModel<'a> {
     m: &'a Model<'a>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
+    kvc: Option<Kvc>,
     pub gpu: Box<dyn Backend>,
     layers: Vec<Layer>,
     output_norm: Option<GpuTensor>,
@@ -1864,6 +1874,20 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
+        let kvc = match (&kv_stage, &qsa) {
+            (Some((sk, _)), Some(b)) if std::env::var("STRATA_KVC").is_ok_and(|v| v != "0") && gpu.has_kvc(c.head_dim) && b.top <= 512 => {
+                let on: Vec<usize> = layers.iter().enumerate().filter(|(il, l)| *il < c.n_layer && crate::host_attn::on_host(*il)
+                    && matches!(&l.mixer, Mixer::Attn { kc, vc, qsa: Some(_), .. } if kc[0].len() == sk.len() && vc[0].len() == sk.len())).map(|(il, _)| il).collect();
+                // Blocks of QSA_POOL positions, in sets of 4.
+                let slots = ctx / QSA_POOL / on.len().max(1) / 4 * 4;
+                if slots >= 512 && sk.len() / ctx * QSA_POOL % 16 == 0 && sk.len() % ctx == 0 {
+                    let (state, todo) = (gpu.zeros::<u32>(on.len() * Kvc::words(slots))?, gpu.zeros::<i32>(1 + 2 * 512 * crate::cpu_worker::TMAX)?);
+                    crate::say!("host KV: decode keeps up to {slots} blocks of {QSA_POOL} positions for each of {} layers in the prefill staging buffers", on.len());
+                    Some(Kvc { layers: on, slots, state, todo, from: usize::MAX.into(), check: (0, 0).into() })
+                } else { None }
+            }
+            _ => None,
+        };
         let (free1, _) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. The check now holds the whole margin, as the backend's `alloc`
@@ -2003,12 +2027,13 @@ impl<'a> GpuModel<'a> {
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, hc_avg, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, kvc, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
     pub fn reset(&mut self) -> anyhow::Result<()> {
         crate::detail!("reset: slot {} drops {} saved ids and its stash", self.cur, self.saved_ids.len());
+        self.kvc_drop();
         self.saved_ids.clear();
         self.reply_base.clear();
         self.reply_mark = 0;
@@ -2299,6 +2324,7 @@ impl<'a> GpuModel<'a> {
     pub fn use_slot(&mut self, s: usize) {
         if let Some(n) = self.next.as_mut() { n.use_slot(s); }
         if s == self.cur { return; }
+        self.kvc_drop();
         let mut q = std::mem::take(&mut self.seqs[s]);
         std::mem::swap(&mut self.pos, &mut q.pos);
         std::mem::swap(&mut self.rope_offset, &mut q.rope);
@@ -2437,9 +2463,21 @@ impl<'a> GpuModel<'a> {
         self.gpu.graph_clear()
     }
 
+    /// The blocks `kvc` holds may no longer be the K/V cache's rows: any write to it but a forward's own does this.
+    fn kvc_drop(&self) { if let Some(k) = &self.kvc { k.from.set(usize::MAX); } }
+
+    /// Before a forward at `self.pos`: empty `kvc` if its blocks are stale or at positions this forward may write again.
+    fn kvc_sync(&self) -> anyhow::Result<()> {
+        let Some(k) = &self.kvc else { return Ok(()) };
+        if self.pos < k.from.get() { self.gpu.memset(&k.state)?; }
+        k.from.set(self.pos);
+        Ok(())
+    }
+
     /// Move the first `used` rows of slot `s`'s attention K/V (and the QSA pooled keys) `d` rows down, dropping the
     /// first `d`. The copies go in pieces of `d` rows from the front, so none overlaps the rows it reads.
     fn kv_shift(&self, s: usize, d: usize, used: usize) -> anyhow::Result<()> {
+        self.kvc_drop();
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
         // `b`'s first `n` units of `w` bytes, `d` units down.
         let mv = |b: &Buf, w: usize, d: usize, n: usize| -> anyhow::Result<()> {
@@ -2460,6 +2498,7 @@ impl<'a> GpuModel<'a> {
     /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
+        self.kvc_drop();
         #[cfg(test)]
         if keep && new > KV_FAIL_ABOVE.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
@@ -3647,6 +3686,7 @@ impl<'a> GpuModel<'a> {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
             for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            m.kvc_drop();
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
@@ -3835,6 +3875,7 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
+        self.kvc_sync()?;
         if self.forward_graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
@@ -3931,6 +3972,33 @@ impl<'a> GpuModel<'a> {
     fn hc_at(&self) -> HcAt {
         let p = |n: &str| self.bufs.get(n).map_or(0, |b| b.addr());
         HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq: p("hq"), emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false, guess: None }
+    }
+
+    /// `attn_decode_q` of a QSA layer (the `at`-th of `k.layers`) through the KV block cache, from the K/V caches `kv` in host
+    /// memory, whose blocks take `bb` bytes each. `STRATA_KVC_CHECK=1` (with STRATA_NO_GRAPH=1) also runs it without the
+    /// cache and compares every value.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_kvc(&self, k: &Kvc, at: usize, il: usize, kv: (u64, u64), bb: usize, step: u64, gq: i32, nt: usize, xq: u64, sel: u64, sst: usize) -> anyhow::Result<u64> {
+        static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_KVC_CHECK").is_some());
+        let (c, g) = (&self.m.cfg, &self.gpu);
+        let (nh, nkv, hd, scale) = (c.n_head, c.n_head_kv, c.head_dim, 1.0 / (c.head_dim as f32).sqrt());
+        let p = |n: &str| self.bufs[n].addr();
+        let qg = if c.q_gate { p("qg") } else { 0 };
+        let (sk, sv) = self.kv_stage.as_ref().map(|(a, b)| (a.addr(), b.addr())).unwrap();
+        let (kcc, vcc) = (sk + (at * k.slots * bb) as u64, sv + (at * k.slots * bb) as u64);
+        let att = || -> anyhow::Result<Vec<u32>> { g.sync()?; g.get::<u32>(&self.bufs["att"], 0, nt * nh * hd) };
+        let want = if *CHECK { g.attn_decode_q(p("q"), kv.0, kv.1, qg, p("att"), p("attp"), step, nh, nkv, hd, scale, gq, nt, 0, sel, sst, 0, 0)?; att()? } else { vec![] };
+        g.kvc_claim(sel, sst, nt, step, k.state.addr() + (4 * at * Kvc::words(k.slots)) as u64, k.slots, k.todo.addr())?;
+        g.kvc_fill(k.todo.addr(), kv.0, kv.1, kcc, vcc, bb)?;
+        let aq = g.attn_decode_kvc(p("q"), kv.0, kv.1, qg, p("att"), p("attp"), step, nh, nkv, hd, scale, gq, nt, xq, sel, sst, kcc, vcc)?;
+        if *CHECK {
+            let bad = att()?.iter().zip(&want).filter(|(a, b)| a != b).count();
+            let (n, d) = k.check.get();
+            k.check.set((n + want.len() as u64, d + bad as u64));
+            let (n1, d1) = k.check.get();
+            if bad > 0 || n1 >> 22 > n >> 22 { crate::say!("STRATA_KVC_CHECK: layer {il}, position {}, {nt} rows: {bad} values differ; {d1} of {n1} in all", self.pos); }
+        }
+        Ok(aq)
     }
 
     /// Where the read before layer `il`'s mixer sends its guess of the router's input, if the worker takes one.
@@ -5431,7 +5499,11 @@ impl<'a> GpuModel<'a> {
                     let out_gemm = vg && (nh * hd) % 64 == 0;
                     let host = sel == 0 && sink_addr == 0 && win == 0 && il < c.n_layer && crate::host_attn::on_host(il)
                         && g.attn_host(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), nt)?;
-                    let aq = if host { 0 } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
+                    let kvc = self.kvc.as_ref().filter(|_| sel != 0 && win == 0 && sink_addr == 0).and_then(|k| Some((k, k.layers.iter().position(|&x| x == il)?)));
+                    let aq = if host { 0 } else if let Some((k, at)) = kvc {
+                        self.attn_kvc(k, at, il, (kc[self.cur].addr(), vc[self.cur].addr()), kc[self.cur].len() / self.kv_rows() * QSA_POOL, step, gq, nt,
+                                      if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst)?
+                    } else { g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), if c.q_gate { p("qg") } else { 0 }, p("att"), p("attp"), step, nh, nkv, hd,
                                              1.0 / (hd as f32).sqrt(), gq, nt, if out_gemm || dense.is_some() { 0 } else { p("attq") }, sel, sst, sink_addr, win)? };
                     if out_gemm {
                         g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;

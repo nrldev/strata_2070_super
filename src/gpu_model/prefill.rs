@@ -1035,6 +1035,7 @@ impl GpuModel<'_> {
                         self.rope_chunk(at(l.b), hd, t, nh, rope)?;
                         self.rope_chunk(kk, hd, t, nkv, rope)?;
                     }
+                    self.kvc_drop();
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
                         1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
@@ -1072,6 +1073,7 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
+                    self.kvc_drop();
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
@@ -1114,6 +1116,7 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                            self.kvc_drop();
                             let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
                             g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
