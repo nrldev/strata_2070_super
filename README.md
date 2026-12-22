@@ -1,5 +1,14 @@
 # RustingStrata
 
+> **This is a modified copy of RustingStrata 1.8.7.** The original engine is written by Vasyl Trefilov:
+> [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata). The branch `2070-super` adds, for cards of
+> the Turing generation that a MoE model does not fit on: int8 prefill GEMMs and sparse prefill attention on the tensor
+> cores, a VRAM cache of the K/V blocks decode reads from host RAM, read-ahead of the experts the CPU computes, fewer
+> kernel launches for hyper-connections, a smaller VRAM reserve for `--chunk dynamic` and a CPU share of prefill that does
+> not depend on timing. The changes, measurements and limits are in [docs/RTX2070S.md](docs/RTX2070S.md) (in Russian).
+> The license is unchanged ([LICENSE.md](LICENSE.md)). The author has not reviewed or endorsed these changes. The install
+> commands below fetch the original release: build this branch from source.
+
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 
 RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts

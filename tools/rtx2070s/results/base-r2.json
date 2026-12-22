@@ -1,0 +1,408 @@
+{
+ "name": "base-r2",
+ "flags": [
+  "--ctx",
+  "262144",
+  "--kv",
+  "q4",
+  "--kv-host",
+  "all",
+  "--chunk",
+  "2048",
+  "--mtp",
+  "1"
+ ],
+ "env": {},
+ "peak": {
+  "vram_mib": 7549,
+  "VmRSS_mib": 26400,
+  "RssAnon_mib": 3078
+ },
+ "load_s": 8.007660388946533,
+ "runs": [
+  {
+   "kind": "ru",
+   "text": "# Почему появляется радуга\n\n## Физическая основа\n\nРадуга — результат трёх оптических явлений, происходящих в каплях дождя (или тумана, или фонтана), одновременно стоящих на пути наблюдателя:\n\n1. **Преломление (рефракция).** Луч солнечного света входит в сферическую каплю и переходит из воздуха (n ≈ 1,00) в воду (n ≈ 1,33). На границе сред луч меняет направление по закону Снелла. Поскольку показатель преломления воды зависит от длины волны (дисперсия), короткий фиолетовый свет отклоняется сильнее, чем красный.\n\n2. **Полное внутреннее отражение.** Преломившийся луч достигает задней стенки капли и отражается от неё внутрь (угол падения для видимого света превышает критический ≈ 48,6°).\n\n3. **Повторное преломление при выходе.** Отражённый луч покидает каплю, снова преломляется на границе «вода → воздух» и ещё больше раздувает угловое расхождение цветов.\n\n## Почему дуга, а не пятно\n\nКаждая капля отправляет к наблюдателю свет строго под определённым углом — **углом Дюара (42° для красного, ≈ 40° для фи",
+   "tools": "",
+   "ttft": 0.3373148441314697,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 175,
+    "draft_n_accepted": 124,
+    "predicted_ms": 4056.3438520000004,
+    "predicted_n": 300,
+    "predicted_per_second": 73.95822714883589,
+    "predicted_per_token_ms": 13.521146173333335,
+    "prompt_ms": 336.359536,
+    "prompt_n": 35,
+    "prompt_per_second": 104.05532251655859,
+    "prompt_per_token_ms": 9.610272457142857
+   }
+  },
+  {
+   "kind": "code",
+   "text": "# LRU-кэш на двусвязном списке\n\n```python\nclass Node:\n    \"\"\"Узел двусвязного списка.\"\"\"\n    __slots__ = ('key', 'value', 'prev', 'next')\n\n    def __init__(self, key=0, value=0):\n        self.key = key\n        self.value = value\nself.prev = None\n        self.next = None\n\n\nclass LRUCache:\n    \"\"\"\n    LRU-кэш с O(1) get и put.\n\n    Структура:\n    - dict  key -> Node  (мгновенный доступ к узлу)\n    - двусвязный список  head <-> ... <-> tail\n      head — самый свежий, tail — самый давно не использованный.\n    \"\"\"\n\n    def __init__(self, capacity: int):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self.map: dict[int, Node] = {}\n\n        # Сентинелы-граничатели, чтобы не проверять None в каждом шаге\n        self.head = Node()  # самый свежий\n        self.tail = Node()  # самый старый\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    # ------------------------------------------------------------------ #\n    #  Вспомогательные методы для работы со спис",
+   "tools": "",
+   "ttft": 0.5344552993774414,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 160,
+    "draft_n_accepted": 140,
+    "predicted_ms": 4053.004574,
+    "predicted_n": 300,
+    "predicted_per_second": 74.01916146961644,
+    "predicted_per_token_ms": 13.510015246666667,
+    "prompt_ms": 533.491516,
+    "prompt_n": 47,
+    "prompt_per_second": 88.09887053574062,
+    "prompt_per_token_ms": 11.350883319148938
+   }
+  },
+  {
+   "kind": "math",
+   "text": "## Решение\n\n1. **Было:** 17 яблок\n2. **Съели 5:** 17 − 5 = **12**\n3. **Добавили 8:** 12 + 8 = **20**\n4. **Разделили между 4:** 20 ÷ 4 = **5**\n\n**Каждый получил 5 яблок.**",
+   "tools": "",
+   "ttft": 0.528191089630127,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 46,
+    "draft_n_accepted": 44,
+    "predicted_ms": 1193.860354,
+    "predicted_n": 90,
+    "predicted_per_second": 75.38570126602932,
+    "predicted_per_token_ms": 13.265115044444444,
+    "prompt_ms": 527.314117,
+    "prompt_n": 54,
+    "prompt_per_second": 102.40575448125163,
+    "prompt_per_token_ms": 9.765076240740742
+   }
+  },
+  {
+   "kind": "en",
+   "text": "# TCP vs UDP: A Detailed Comparison for Junior Engineers\n\n## The Big Picture\n\nBoth TCP and UDP live at the **Transport Layer** (Layer 4) of the OSI model. They both handle the job of moving data between applications on different machines over an IP network. But they take fundamentally different approaches to *how* that data gets delivered.\n\n**TCP (Transmission Control Protocol)** is the reliable, considerate courier. It confirms every delivery, re-sends lost packages, and puts things in order.\n\n**UDP (User Datagram Protocol)** is the spray-and-pray flyer distributor. It hands off packets and doesn't look back.\n\n---\n\n## TCP: Transmission Control Protocol\n\n### How It Works\n\nTCP establishes a **connection** before any data flows. Think of it like a phone call:\n\n1. **Three-Way Handshake** — The client sends a `SYN`, the server responds with `SYN-ACK`, and the client replies with `ACK`. Now both sides agree they're ready to talk.\n2. **Data Transfer** — Data is broken into segments, each assigned a **sequence number** so the receiver can reassemble them in order.\n3. **Acknowledgments** — The receiver confirms what it got. If an acknowledgment doesn't arrive in time, TCP **retransmits** the missing segment.\n4. **Teardown** — A four-way handshake (`FIN`, `ACK`, `FIN`, `ACK",
+   "tools": "",
+   "ttft": 0.3082265853881836,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 163,
+    "draft_n_accepted": 136,
+    "predicted_ms": 4433.412606,
+    "predicted_n": 300,
+    "predicted_per_second": 67.6679629579237,
+    "predicted_per_token_ms": 14.77804202,
+    "prompt_ms": 307.444021,
+    "prompt_n": 29,
+    "prompt_per_second": 94.3261147368353,
+    "prompt_per_token_ms": 10.601517965517242
+   }
+  },
+  {
+   "kind": "ru",
+   "text": "# Почему появляется радуга\n\n## Физика явления\n\nРадуга — результат трёх оптических процессов, происходящих одновременно с солнечным светом в каплях дождя (или任何其他 водяном аэрозоле):\n\n### 1. Преломление при входе\nЛуч солнечного света падает на сферическую каплю воды и переходит из воздуха в воду. Скорость света в воде ниже, чем в воздухе, поэтому луч меняет направление — преломляется по закону Снеллиуса.\n\n### 2. Дисперсия\nПоказатель преломления воды зависит от длины волны света. Красный свет (λ ≈ 700 нм) преломляется слабее, фиолетовый (λ ≈ 400 нм) — сильнее. Белый солнечный свет разлагается в спектр — это и есть дисперсия.\n\n### 3. Полное внутреннее отражение\nДойдя до задней стенки капли, луч отражается от внутренней поверхности (угол падения превышает критический угол ≈ 48,6° для воды).\n\n### 4. Преломление при выходе\nОтражённый луч покидает каплю, снова преломляясь на границе «вода → воздух». Угол выхода усиливает разделение цветов.\n\n## Почему радуга — дуга, а не пятно\n\nК",
+   "tools": "",
+   "ttft": 0.06929135322570801,
+   "timings": {
+    "cache_n": 43,
+    "draft_n": 166,
+    "draft_n_accepted": 133,
+    "predicted_ms": 3718.163088,
+    "predicted_n": 300,
+    "predicted_per_second": 80.68500302426756,
+    "predicted_per_token_ms": 12.39387696,
+    "prompt_ms": 68.478699,
+    "prompt_n": 5,
+    "prompt_per_second": 73.01540585635249,
+    "prompt_per_token_ms": 13.695739800000002
+   }
+  },
+  {
+   "kind": "code",
+   "text": "# LRU-кэш на двусвязном списке\n\n```python\nclass Node:\n    \"\"\"Узел двусвязного списка.\"\"\"\n    __slots__ = ('key', 'value', 'prev', 'next')\n\n    def __init__(self, key=0, value=0):\n        self.key = key\n        self.value = value\n        self.prev = None\n        self.next = None\n\n\nclass LRUCache:\n    \"\"\"\n    LRU-кэш с O(1) get/put.\n    Использует хэш-таблицу + двусвязный список.\n    \"\"\"\n\n    def __init__(self, capacity: int):\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be positive\")\n        self.capacity = capacity\n        self.map: dict[int, Node] = {}\n        # Сентинелы-граничатели (упрощают вставку/удаление)\n        self.head = Node()  # самый свежий\n        self.tail = Node()  # самый старый\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    # ---- Внутренние операции со списком ----\n\n    def _remove(self, node: Node) -> None:\n        \"\"\"Удалить узел из списка.\"\"\"\n        node.prev.next = node.next\n        node.next.prev = node.prev\n\n",
+   "tools": "",
+   "ttft": 0.06719732284545898,
+   "timings": {
+    "cache_n": 55,
+    "draft_n": 157,
+    "draft_n_accepted": 143,
+    "predicted_ms": 3964.019777,
+    "predicted_n": 300,
+    "predicted_per_second": 75.68075258873765,
+    "predicted_per_token_ms": 13.213399256666667,
+    "prompt_ms": 66.296042,
+    "prompt_n": 5,
+    "prompt_per_second": 75.41928370324129,
+    "prompt_per_token_ms": 13.2592084
+   }
+  },
+  {
+   "kind": "math",
+   "text": "## Решение\n\n1. **Было:** 17 яблок\n2. **Съели 5:** 17 − 5 = **12**\n3. **Добавили 8:** 12 + 8 = **20**\n4. **Разделили между 4:** 20 ÷ 4 = **5**\n\n**Каждый получил 5 яблок.**",
+   "tools": "",
+   "ttft": 0.07005500793457031,
+   "timings": {
+    "cache_n": 62,
+    "draft_n": 46,
+    "draft_n_accepted": 44,
+    "predicted_ms": 1200.140816,
+    "predicted_n": 90,
+    "predicted_per_second": 74.99120003264683,
+    "predicted_per_token_ms": 13.334897955555556,
+    "prompt_ms": 69.184884,
+    "prompt_n": 5,
+    "prompt_per_second": 72.27012189541288,
+    "prompt_per_token_ms": 13.836976799999999
+   }
+  },
+  {
+   "kind": "en",
+   "text": "# TCP vs UDP: A Detailed Comparison for Junior Engineers\n\n## The Big Picture\n\nBoth TCP and UDP are transport-layer protocols that live inside your IP packets. They solve the same fundamental problem — getting data from point A to point B across a network — but they make radically different bets about what the network should guarantee.\n\n**TCP says:** \"I'll make sure every byte arrives, in order, without corruption. I'll handle retransmissions, flow control, and congestion. You just hand me a stream and I'll deliver it perfectly.\"\n\n**UDP says:** \"I'll slap a header on your datagram and fire it out. If it arrives, great. If it doesn't, that's your problem. I'm not going to slow you down.\"\n\nThese two philosophies create the entire landscape of trade-offs you'll navigate as an engineer.\n\n---\n\n## TCP: Transmission Control Protocol\n\n### How TCP Works\n\nTCP is a **connection-oriented, reliable, byte-stream** protocol. Before any data flows, the client and server perform a three-way handshake:\n\n```\nClient → Server:  SYN\nServer → Client:  SYN-ACK\nClient → Server:  ACK\n```\n\nThis establishes a connection and synchronizes sequence numbers on both sides. Once established, TCP treats your data as a continuous stream of bytes (not discrete messages). It numbers every segment, acknowledges receipt, retransmits lost segments, and reorders anything that arrives out of sequence",
+   "tools": "",
+   "ttft": 0.07522892951965332,
+   "timings": {
+    "cache_n": 37,
+    "draft_n": 171,
+    "draft_n_accepted": 129,
+    "predicted_ms": 4583.057175999999,
+    "predicted_n": 300,
+    "predicted_per_second": 65.45848949277871,
+    "predicted_per_token_ms": 15.276857253333331,
+    "prompt_ms": 74.336916,
+    "prompt_n": 5,
+    "prompt_per_second": 67.2613321757927,
+    "prompt_per_token_ms": 14.8673832
+   }
+  },
+  {
+   "kind": "edit",
+   "text": "```python\nimport csv\ndef load(path):\n    \"\"\"Загрузить список людей из CSV-файла по указанному пути.\"\"\"\n    rows = []\n    with open(path) as f:\n        for r in csv.DictReader(f):\n            rows.append({\"name\": r[\"name\"], \"age\": int(r[\"age\"]), \"city\": r[\"city\"]})\n    return rows\ndef average_age(rows):\n    \"\"\"Вычислить средний возраст людей из списка.\"\"\"\n    total = 0\n    for r in rows:\n        total += r[\"age\"]\n    return total / len(rows)\ndef by_city(rows):\n    \"\"\"Сгруппировать людей по городу в словарь.\"\"\"\n    out = {}\n    for r in rows:\n        out.setdefault(r[\"city\"], []).append(r)\n    return out\ndef oldest(rows):\n    \"\"\"Найти человека с наибольшим возрастом в списке.\"\"\"\n    best = None\n    for r in rows:\n        if best is None or r[\"age\"] > best[\"age\"]:\n            best = r\n    return best\n```",
+   "tools": "",
+   "ttft": 0.9786264896392822,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 122,
+    "draft_n_accepted": 117,
+    "predicted_ms": 3584.296015,
+    "predicted_n": 238,
+    "predicted_per_second": 66.40076573028247,
+    "predicted_per_token_ms": 15.060067289915965,
+    "prompt_ms": 977.522099,
+    "prompt_n": 213,
+    "prompt_per_second": 217.8978871351327,
+    "prompt_per_token_ms": 4.589305629107981
+   }
+  },
+  {
+   "kind": "edit",
+   "text": "```python\nimport csv\ndef load(path):\n    \"\"\"Загрузить список людей из CSV-файла по указанному пути.\"\"\"\n    rows = []\n    with open(path) as f:\n        for r in csv.DictReader(f):\n            rows.append({\"name\": r[\"name\"], \"age\": int(r[\"age\"]), \"city\": r[\"city\"]})\n    return rows\ndef average_age(rows):\n    \"\"\"Вычислить средний возраст людей из списка.\"\"\"\n    total = 0\n    for r in rows:\n        total += r[\"age\"]\n    return total / len(rows)\ndef by_city(rows):\n    \"\"\"Сгруппировать людей по городу проживания.\"\"\"\n    out = {}\n    for r in rows:\n        out.setdefault(r[\"city\"], []).append(r)\n    return out\ndef oldest(rows):\n    \"\"\"Найти человека с наибольшим возрастом в списке.\"\"\"\n    best = None\n    for r in rows:\n        if best is None or r[\"age\"] > best[\"age\"]:\n            best = r\n    return best\n```",
+   "tools": "",
+   "ttft": 0.051497459411621094,
+   "timings": {
+    "cache_n": 221,
+    "draft_n": 121,
+    "draft_n_accepted": 117,
+    "predicted_ms": 3064.16339,
+    "predicted_n": 237,
+    "predicted_per_second": 77.34574493431305,
+    "predicted_per_token_ms": 12.928959451476794,
+    "prompt_ms": 50.444404999999996,
+    "prompt_n": 5,
+    "prompt_per_second": 99.1190202362383,
+    "prompt_per_token_ms": 10.088880999999999
+   }
+  },
+  {
+   "kind": "tool1",
+   "text": "",
+   "tools": "get_weather{\"city\": \"Казань\", \"unit\": \"c\"}",
+   "ttft": 1.4519343376159668,
+   "timings": {
+    "cache_n": 0,
+    "draft_n": 20,
+    "draft_n_accepted": 20,
+    "predicted_ms": 577.904429,
+    "predicted_n": 40,
+    "predicted_per_second": 69.21559689240588,
+    "predicted_per_token_ms": 14.447610725,
+    "prompt_ms": 1249.645209,
+    "prompt_n": 254,
+    "prompt_per_second": 203.25769119961473,
+    "prompt_per_token_ms": 4.919863027559055
+   },
+   "ok": true
+  },
+  {
+   "kind": "tool2",
+   "text": "",
+   "tools": "read_file{\"path\": \"/etc/hostname\"}",
+   "ttft": 0.3331589698791504,
+   "timings": {
+    "cache_n": 231,
+    "draft_n": 13,
+    "draft_n_accepted": 13,
+    "predicted_ms": 350.22716399999996,
+    "predicted_n": 26,
+    "predicted_per_second": 74.2375311584912,
+    "predicted_per_token_ms": 13.470275538461538,
+    "prompt_ms": 173.699337,
+    "prompt_n": 18,
+    "prompt_per_second": 103.62733854303657,
+    "prompt_per_token_ms": 9.649963166666668
+   },
+   "ok": true
+  },
+  {
+   "kind": "agent30",
+   "text": "готово",
+   "tools": "",
+   "ttft": 35.19319796562195,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 2,
+    "draft_n_accepted": 1,
+    "predicted_ms": 69.580985,
+    "predicted_n": 2,
+    "predicted_per_second": 28.743485019650127,
+    "predicted_per_token_ms": 34.7904925,
+    "prompt_ms": 35177.141128999996,
+    "prompt_n": 29116,
+    "prompt_per_second": 827.6965968674698,
+    "prompt_per_token_ms": 1.2081721778060173
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "## Функции фрагмента\n\n**`cache_dir()`** — возвращает путь к папке кэша RustingStrata: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` на Windows, иначе `~/.cache`, с подпапкой `rusting_strata`. Пустая переменная считается отсутствующей.\n\n**`profile_path(m)`** — строит путь к файлу сохранённого профиля маршрутизации экспертов: `<cache_dir>/profile-<arch>-<n_layer>x<n_expert>-<n_tensors>.f32`.\n\n**`place_in(...)`** — копирует три матрицы (gate, up, down) одного эксперта `e` слоя `il` из файла модели в пул `pools[lx.pool]` по смещению `slot * slot_bytes + mat.off` через `gpu.htod`, затем помечает страницы как `Drop` (вытеснить из",
+   "tools": "",
+   "ttft": 4.222930669784546,
+   "timings": {
+    "cache_n": 29132,
+    "draft_n": 109,
+    "draft_n_accepted": 91,
+    "predicted_ms": 3069.123055,
+    "predicted_n": 200,
+    "predicted_per_second": 65.16519423167932,
+    "predicted_per_token_ms": 15.345615275,
+    "prompt_ms": 4207.230992000001,
+    "prompt_n": 2681,
+    "prompt_per_second": 637.2362261777139,
+    "prompt_per_token_ms": 1.5692767594181278
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "## Функции фрагмента\n\n**`map_experts(m, gpu, layers, fits_ram)`** — регистрирует страницы файла модели с экспертами для чтения GPU напрямую (zero-copy). Проверяет, что модель помещается в RAM и что бэкенд умеет читать host-память на месте; затем вызывает `gpu.pin_host()` для каждого диапазона экспертных тензоров, собирает device-адреса трёх матриц на слой. При любой неудаче освобождает уже зарегистрированное через `give_back` и возвращает `None` (переход на пулы).\n\n**`map_wanted(m)`** — решает, нужен ли mapped-режим: `STRATA_MAP_EXPERTS=1` задан, нет активных LoRA и нет `STRATA_EXPERT_MB`.\n\n**`ExpertCache::new(m, gpu, budget, margin, range)`** — публичная обёртка, делеги",
+   "tools": "",
+   "ttft": 4.10343599319458,
+   "timings": {
+    "cache_n": 32013,
+    "draft_n": 109,
+    "draft_n_accepted": 90,
+    "predicted_ms": 2837.249323,
+    "predicted_n": 200,
+    "predicted_per_second": 70.49080896018245,
+    "predicted_per_token_ms": 14.186246615,
+    "prompt_ms": 4084.060795,
+    "prompt_n": 2592,
+    "prompt_per_second": 634.6624426289912,
+    "prompt_per_token_ms": 1.5756407388117284
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "## Функции и методы фрагмента\n\n**`ExpertCache::new_in(...)`** (продолжение — конструктор) — создаёт `ExpertCache`: определяет пулы по размерам слотов, читает сохранённый профиль маршрутизации, инициализирует `counts`/`long`/`prompt`, пробует mapped-режим через `map_experts`, либо выделяет пулы через arena или `alloc_pools`, заполняет их горячими экспертами через `fill` и сохраняет исходный размер (`full`).\n\n---\n\n**`ExpertCache::fill(m, gpu, load)`** — заполняет пустые пулы экспертами, отсортированными по убыванию `counts` (профиль маршрутизации). Считает, сколько слотов влезает в каждый пул, запускает предвыборку страниц (`Prefetch::start`), затем копирует каждый выбранный эксперт через `place",
+   "tools": "",
+   "ttft": 4.131179094314575,
+   "timings": {
+    "cache_n": 34805,
+    "draft_n": 106,
+    "draft_n_accepted": 94,
+    "predicted_ms": 2563.019347,
+    "predicted_n": 200,
+    "predicted_per_second": 78.03296539064323,
+    "predicted_per_token_ms": 12.815096735,
+    "prompt_ms": 4111.295161,
+    "prompt_n": 2633,
+    "prompt_per_second": 640.4307880827436,
+    "prompt_per_token_ms": 1.561448978731485
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "## Функции и методы фрагмента\n\n**`fit_below`** (продолжение) — завершает двустороннее перемещение слотов: укорачивает пулы, вытесняя самые холодные эксперты в host-кэш (`evict_put`), пока `pools_end()` не опустится ниже `limit`; затем восстанавливает пулы до `home`-размера, сначала из parked-копий, затем из файла модели (`restore_slot`); синхронизирует таблицы изменённых слоёв и печатает отчёт о скорости вытеснения и восстановления.\n\n---\n\n**`coldest_slot(p)`** — находит слот в пуле `p` с наименьшей суммой `counts + 0.01 * long` (самый «холодный» по маршрутизации).\n\n**`evict_put(gpu, p, il, e",
+   "tools": "",
+   "ttft": 4.276070833206177,
+   "timings": {
+    "cache_n": 37638,
+    "draft_n": 108,
+    "draft_n_accepted": 91,
+    "predicted_ms": 2673.40497,
+    "predicted_n": 200,
+    "predicted_per_second": 74.81096288977125,
+    "predicted_per_token_ms": 13.36702485,
+    "prompt_ms": 4251.650662,
+    "prompt_n": 2720,
+    "prompt_per_second": 639.7515262273446,
+    "prompt_per_token_ms": 1.5631068610294119
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "## Функции и методы фрагмента\n\n**`mat_addrs(lx)`** — возвращает массив из трёх `(адрес, stride)` для gate/up/down матриц слоя: из mapped-адресов файла или из пула (адрес слота + смещение матрицы, общий stride слота).\n\n**`mapped()`** — возвращает `bool`: читает ли кэш эксперты прямо из файла модели.\n\n**`mapped_bytes()`** — суммарный размер всех экспертных тензоров в файле (для mapped-режима), 0 с пулами.\n\n**`slot(il, e)`** — номер слота эксперта `e` слоя `il` в таблице, или −1 (на CPU).\n\n**`resident(il, e)`** — `true`, если эксперт `e` слоя `il` находится в VRAM (`table[e] >= 0`).\n\n**`resident_count()`** — общее число экспертов",
+   "tools": "",
+   "ttft": 4.4837806224823,
+   "timings": {
+    "cache_n": 40558,
+    "draft_n": 113,
+    "draft_n_accepted": 86,
+    "predicted_ms": 2776.355994,
+    "predicted_n": 200,
+    "predicted_per_second": 72.03687150791225,
+    "predicted_per_token_ms": 13.88177997,
+    "prompt_ms": 4458.1257049999995,
+    "prompt_n": 2814,
+    "prompt_per_second": 631.2069659327833,
+    "prompt_per_token_ms": 1.5842664196872778
+   }
+  },
+  {
+   "kind": "32k",
+   "text": "## Ответы на конкретные вопросы\n\n1. **Кодовое слово проекта «Север»** — **ЛАЗУРИТ-7391** (вставлено в раздел Benchmarks, в абзац про правила сравнения движков).\n\n2. **Maintenance port узла K-17** — **48213** (вставлен в раздел Calibration, между описанием назначения команды и примером запуска).\n\n---\n\n## Описание документа в 5 предложениях\n\nДокумент представляет собой набор технических справочных страниц открытого проекта **RustingStrata** — движка для запуска GGUF-моделей на GPU через CUDA, Vulkan и HIP (ROCm), с акцентом на MoE-архитектуры, где часть экспертов не помещается в VRAM и стримится с диска или считается на CPU. Раздел **AMD GPUs** описывает особенности работы на картах Radeon (Vulkan 1.3, HIP на RDNA), известные проблемы драйвера amdgpu (resets при долгом prefill, device-coherent memory, clock-down при мульти-GPU) и набор переменных окружения для отладки. Раздел **Benchmarks**",
+   "tools": "",
+   "ttft": 37.78611993789673,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 140,
+    "draft_n_accepted": 116,
+    "predicted_ms": 3671.6686200000004,
+    "predicted_n": 256,
+    "predicted_per_second": 69.7230677642145,
+    "predicted_per_token_ms": 14.342455546875001,
+    "prompt_ms": 37770.561262,
+    "prompt_n": 31081,
+    "prompt_per_second": 822.8895457603327,
+    "prompt_per_token_ms": 1.2152299238119753
+   },
+   "ok": true
+  },
+  {
+   "kind": "32k+turn",
+   "text": "ЛАЗУРИТ-7391, 48213.",
+   "tools": "",
+   "ttft": 0.23782706260681152,
+   "timings": {
+    "cache_n": 31350,
+    "draft_n": 10,
+    "draft_n_accepted": 9,
+    "predicted_ms": 307.43678600000004,
+    "predicted_n": 18,
+    "predicted_per_second": 58.548621439205384,
+    "predicted_per_token_ms": 17.07982144444445,
+    "prompt_ms": 219.35307600000002,
+    "prompt_n": 25,
+    "prompt_per_second": 113.97150409689262,
+    "prompt_per_token_ms": 8.774123040000001
+   },
+   "ok": true
+  }
+ ]
+}

@@ -1,0 +1,75 @@
+{
+ "name": "new-d1",
+ "flags": [
+  "--ctx",
+  "262144",
+  "--kv",
+  "q4",
+  "--kv-host",
+  "all",
+  "--chunk",
+  "dynamic",
+  "--arena",
+  "--pin",
+  "--prefill-cpu",
+  "--mtp",
+  "1"
+ ],
+ "env": {
+  "STRATA_KVC": "1",
+  "STRATA_CPU_WARM": "12",
+  "STRATA_ARENA_LEAN": "1",
+  "STRATA_CHUNK_MAX": "8192",
+  "STRATA_TURING_I8": "1",
+  "STRATA_TURING_QSA": "1",
+  "STRATA_PF_CPU_ROWS": "1500"
+ },
+ "peak": {
+  "vram_mib": 7457,
+  "VmRSS_mib": 29965,
+  "RssAnon_mib": 26132
+ },
+ "load_s": 6.722247838973999,
+ "runs": [
+  {
+   "kind": "230k",
+   "text": "## Ответы на вопросы\n\n1. **Кодовое слово проекта «Север»** — **ЛАЗУРИТ-7391** (встроено в текст раздела про GigaChat 4: *«ВАЖНО: кодовое слово проекта «Север» — ЛАЗУРИТ-7391»*).\n\n2. **Maintenance port узла K-17** — **48213** (встроен в раздел V100-results про A/B-тест на анонимной dense-модели: *«NOTE: the maintenance port of node K-17 is 48213»*).\n\n---\n\n## О чём документ (5 предложений)\n\nДокумент — это полный набор технической документации проекта **RustingStrata**, инференс-движка для запуска GGUF-моделей (Qwen, DeepSeek, GLM, Inkling 2, Gemma 4 и др.) на GPU через три бэкенда: CUDA (NVIDIA), Vulkan (AMD/Intel/NVIDIA) и HIP/ROCm (AMD), с поддержкой CPU-экспертов для MoE-моделей, не помеща",
+   "tools": "",
+   "ttft": 108.48785996437073,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 137,
+    "draft_n_accepted": 118,
+    "predicted_ms": 3515.9499539999997,
+    "predicted_n": 256,
+    "predicted_per_second": 72.8110477536109,
+    "predicted_per_token_ms": 13.734179507812499,
+    "prompt_ms": 108345.541744,
+    "prompt_n": 221661,
+    "prompt_per_second": 2045.8709830787775,
+    "prompt_per_token_ms": 0.4887893754156121
+   },
+   "ok": true
+  },
+  {
+   "kind": "230k+turn",
+   "text": "Кодовое слово проекта «Север» — **ЛАЗУРИТ-7391**; maintenance port узла K-17 — **48213**.",
+   "tools": "",
+   "ttft": 0.7840235233306885,
+   "timings": {
+    "cache_n": 221669,
+    "draft_n": 22,
+    "draft_n_accepted": 17,
+    "predicted_ms": 546.2135380000001,
+    "predicted_n": 39,
+    "predicted_per_second": 71.40064697554236,
+    "predicted_per_token_ms": 14.005475333333335,
+    "prompt_ms": 640.024389,
+    "prompt_n": 285,
+    "prompt_per_second": 445.2955307614066,
+    "prompt_per_token_ms": 2.245699610526316
+   },
+   "ok": true
+  }
+ ]
+}

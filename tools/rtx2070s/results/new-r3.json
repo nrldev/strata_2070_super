@@ -1,0 +1,419 @@
+{
+ "name": "new-r3",
+ "flags": [
+  "--ctx",
+  "262144",
+  "--kv",
+  "q4",
+  "--kv-host",
+  "all",
+  "--chunk",
+  "dynamic",
+  "--arena",
+  "--pin",
+  "--prefill-cpu",
+  "--mtp",
+  "1"
+ ],
+ "env": {
+  "STRATA_KVC": "1",
+  "STRATA_CPU_WARM": "12",
+  "STRATA_ARENA_LEAN": "1",
+  "STRATA_CHUNK_MAX": "8192",
+  "STRATA_TURING_I8": "1",
+  "STRATA_TURING_QSA": "1",
+  "STRATA_PF_CPU_ROWS": "1500"
+ },
+ "peak": {
+  "vram_mib": 7543,
+  "VmRSS_mib": 29399,
+  "RssAnon_mib": 26942
+ },
+ "load_s": 5.428344488143921,
+ "runs": [
+  {
+   "kind": "ru",
+   "text": "# Почему появляется радуга\n\n## Физическая основа\n\nРадуга — результат трёх последовательных оптических явлений в каплях дождя (или任何其他 мелких сферических капель): **преломление → внутреннее отражение → повторное преломление** при выходе капли.\n\n### Пошагово, что происходит с лучом света\n\n1. **Вход в каплю (преломление).** Солнечный луч летит почти горизонтально и попадает в сферическую каплю воды. На границе «воздух → вода» луч меняет направление, потому что скорость света в воде ниже, чем в воздухе (показатель преломления воды n ≈ 1,333).\n\n2. **Внутри капли — разделение цветов.** Показатель преломления зависит от длины волны (дисперсия): красный свет (λ ≈ 700 нм) преломляется слабее (n ≈ 1,331), фиолетовый (λ ≈ 400 нм) — сильнее (n ≈ 1,343). Поэтому белый луч, пройдя через каплю, расщепляется в спектр — каждый цвет идёт под своим углом.\n\n3. **Внутреннее отражение.** Лучи, дойдя до задней стенки капли, отражаются от неё (полное внутреннее отражение не",
+   "tools": "",
+   "ttft": 0.32006025314331055,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 163,
+    "draft_n_accepted": 136,
+    "predicted_ms": 3133.838845,
+    "predicted_n": 300,
+    "predicted_per_second": 95.72923651726578,
+    "predicted_per_token_ms": 10.446129483333333,
+    "prompt_ms": 319.168991,
+    "prompt_n": 35,
+    "prompt_per_second": 109.65977581449947,
+    "prompt_per_token_ms": 9.11911402857143
+   }
+  },
+  {
+   "kind": "code",
+   "text": "# LRU-кэш на двусвязном списке\n\n```python\nclass Node:\n    \"\"\"Узел двусвязного списка.\"\"\"\n    __slots__ = ('key', 'value', 'prev', 'next')\n\n    def __init__(self, key=0, value=0):\n        self.key = key\n        self.value = value\nself.prev = None\n        self.next = None\n\n\nclass LRUCache:\n    \"\"\"\n    LRU-кэш с O(1) get/put.\n    Двусвязный список + хеш-таблица (dict).\n    \"\"\"\n\n    def __init__(self, capacity: int):\n        if capacity <= 0:\n            raise ValueError(\"Capacity must be positive\")\n        self.capacity = capacity\n        self.map: dict[int, Node] = {}\n\n        # Сентинелы-граничные узлы (head ↔ tail)\n        self.head = Node()  # самый свежий\n        self.tail = Node()  # самый старый\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    # ---- вспомогательные методы списка ----\n\n    def _remove(self, node: Node) -> None:\n        \"\"\"Удалить узел из списка.\"\"\"\n        node.prev.next = node.next\n        node.next.prev = node.prev\n\n    def _add_to_front(self, node:",
+   "tools": "",
+   "ttft": 0.33384180068969727,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 157,
+    "draft_n_accepted": 143,
+    "predicted_ms": 3193.237016,
+    "predicted_n": 300,
+    "predicted_per_second": 93.94855392719774,
+    "predicted_per_token_ms": 10.644123386666667,
+    "prompt_ms": 332.98303200000004,
+    "prompt_n": 47,
+    "prompt_per_second": 141.14833334810885,
+    "prompt_per_token_ms": 7.0847453617021285
+   }
+  },
+  {
+   "kind": "math",
+   "text": "## Решение\n\n1. **Было:** 17 яблок\n2. **Съели 5:** 17 − 5 = **12**\n3. **Добавили 8:** 12 + 8 = **20**\n4. **Разделили между 4:** 20 ÷ 4 = **5**\n\n**Каждый получил 5 яблок.**",
+   "tools": "",
+   "ttft": 0.32454824447631836,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 46,
+    "draft_n_accepted": 44,
+    "predicted_ms": 931.903357,
+    "predicted_n": 90,
+    "predicted_per_second": 96.57653803258056,
+    "predicted_per_token_ms": 10.354481744444445,
+    "prompt_ms": 323.63608,
+    "prompt_n": 54,
+    "prompt_per_second": 166.85407881593426,
+    "prompt_per_token_ms": 5.993260740740741
+   }
+  },
+  {
+   "kind": "en",
+   "text": "# TCP vs UDP: A Detailed Comparison for Junior Engineers\n\n## The Big Picture\n\nBoth TCP and UDP live at the **Transport Layer** (Layer 4) of the OSI model. They both handle the job of moving data between applications on different machines over an IP network. But they take fundamentally different approaches to *how* that data gets delivered.\n\n**TCP** is the reliable, careful courier who gets a signature on delivery. **UDP** is the postal worker who just drops the letter in the mailbox and keeps walking.\n\nNeither is \"better\" — they're tools for different jobs.\n\n---\n\n## TCP: Transmission Control Protocol\n\n### What It Does\n\nTCP provides **connection-oriented, reliable, ordered** byte-stream delivery between two endpoints. Before any data flows, the two sides perform a handshake. After that, every byte sent is tracked, acknowledged, and retransmitted if it goes missing.\n\n### The Three-Way Handshake\n\n```\nClient                          Server\n  |                               |\n  |-------- SYN ----------------->|   (1) \"I want to connect\"\n  |                               |\n  |<------- SYN-ACK --------------|   (2) \"Got it, I'm ready\"\n  |                               |\n  |-------- ACK ----------------->|   (3) \"Great, let's talk\"\n  |                               |\n  |     Data transfer begins      |\n```\n\nThis costs one extra round trip before the first",
+   "tools": "",
+   "ttft": 0.29435038566589355,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 160,
+    "draft_n_accepted": 140,
+    "predicted_ms": 3402.21391,
+    "predicted_n": 300,
+    "predicted_per_second": 88.17787709297797,
+    "predicted_per_token_ms": 11.340713033333333,
+    "prompt_ms": 293.618008,
+    "prompt_n": 29,
+    "prompt_per_second": 98.76778402501799,
+    "prompt_per_token_ms": 10.124758896551723
+   }
+  },
+  {
+   "kind": "ru",
+   "text": "# Почему появляется радуга\n\n## Физика явления\n\nРадуга — результат трёх последовательных оптических процессов, происходящих в каплях дождя (или任何其他 мелких сферических капель — тумана, брызг):\n\n### 1. Преломление при входе\nЛуч солнечного света падает на сферическую каплю и входит в неё из воздуха в воду. На границе двух сред луч меняет направление (преломляется по закону Снелла). Поскольку показатель преломления воды зависит от длины волны (дисперсия), разные цвета отклоняются на немного разные углы: фиолетовый — сильнее всего, красный — слабее всего.\n\n### 2. Отражение от задней стенки\nДостигнув дальней内壁 капли, луч отражается от внутренней поверхности. Для основной радуги это **полное внутреннее отражение** происходит один раз.\n\n### 3. Преломление при выходе\nОтражённый луч возвращается к передней поверхности капли и выходит в воздух, снова преломляясь. Дисперсия усиливается — цвета расходятся ещё больше.\n\n## Почему дуга, а не точка\n\nКлючевой момент: для каждого цвета существует угол **максимального выхода** (угол отклонения луча от исходного направления):\n\n| Цвет | Угол отклонения |\n|------|----------------",
+   "tools": "",
+   "ttft": 0.06687092781066895,
+   "timings": {
+    "cache_n": 43,
+    "draft_n": 171,
+    "draft_n_accepted": 128,
+    "predicted_ms": 3168.42761,
+    "predicted_n": 300,
+    "predicted_per_second": 94.68418942353554,
+    "predicted_per_token_ms": 10.561425366666667,
+    "prompt_ms": 66.14614300000001,
+    "prompt_n": 5,
+    "prompt_per_second": 75.5901972999393,
+    "prompt_per_token_ms": 13.229228600000003
+   }
+  },
+  {
+   "kind": "code",
+   "text": "# LRU-кэш на двусвязном списке\n\n```python\nclass Node:\n    \"\"\"Узел двусвязного списка.\"\"\"\n    __slots__ = ('key', 'value', 'prev', 'next')\n\n    def __init__(self, key=0, value=0):\n        self.key = key\n        self.value = value\nself.prev = None\n        self.next = None\n\n\nclass LRUCache:\n    \"\"\"\n    LRU-кэш с O(1) get и put.\n\n    Структура:\n    - dict  key -> Node  (мгновенный доступ)\n    - двусвязный список  (порядок использования: head = MRU, tail = LRU)\n    \"\"\"\n\n    def __init__(self, capacity: int):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self.cache: dict[int, Node] = {}\n        # Сентинелы-граничатели упрощают вставку/удаление\n        self.head = Node()  # MRU-сторона\n        self.tail = Node()  # LRU-сторона\n        self.head.next = self.tail\n        self.tail.prev = self.head\n\n    # ---- внутренние вспомогательные методы ----\n\n    def _remove(self, node: Node) -> None:",
+   "tools": "",
+   "ttft": 0.06528854370117188,
+   "timings": {
+    "cache_n": 55,
+    "draft_n": 161,
+    "draft_n_accepted": 139,
+    "predicted_ms": 3186.898672,
+    "predicted_n": 300,
+    "predicted_per_second": 94.1354058840312,
+    "predicted_per_token_ms": 10.622995573333332,
+    "prompt_ms": 64.513367,
+    "prompt_n": 5,
+    "prompt_per_second": 77.50331803329998,
+    "prompt_per_token_ms": 12.902673400000001
+   }
+  },
+  {
+   "kind": "math",
+   "text": "17 − 5 + 8 = 20\n\n20 ÷ 4 = **5 яблок каждому**",
+   "tools": "",
+   "ttft": 0.06688070297241211,
+   "timings": {
+    "cache_n": 62,
+    "draft_n": 14,
+    "draft_n_accepted": 12,
+    "predicted_ms": 310.46936200000005,
+    "predicted_n": 26,
+    "predicted_per_second": 83.74417312069588,
+    "predicted_per_token_ms": 11.941129307692309,
+    "prompt_ms": 66.077783,
+    "prompt_n": 5,
+    "prompt_per_second": 75.66839825724783,
+    "prompt_per_token_ms": 13.2155566
+   }
+  },
+  {
+   "kind": "en",
+   "text": "# TCP vs UDP: A Detailed Comparison for Junior Engineers\n\n## The Big Picture\n\nBoth TCP and UDP live at the **Transport Layer** (Layer 4) of the OSI model. They both handle the job of moving data between applications on different machines over an IP network. But they take fundamentally different approaches to *how* that data gets delivered.\n\n**TCP (Transmission Control Protocol)** is like certified mail with delivery confirmation. It guarantees your package arrives, arrives in order, and isn't corrupted.\n\n**UDP (User Datagram Protocol)** is like dropping a postcard in a mailbox. It says \"I sent this.\" Whether it arrives, arrives on time, or arrives in the right order — that's not UDP's problem.\n\n---\n\n## TCP: The Reliable Workhorse\n\n### How TCP Works\n\nTCP establishes a **connection** before any data flows. This is the famous **three-way handshake**:\n\n```\nClient                          Server\n  |                               |\n  |------ SYN ------------------>|   \"I want to talk to you\"\n  |                               |\n  |<----- SYN-ACK --------------|   \"I hear you, let's talk\"\n  |                               |\n  |------ ACK ------------------>|   \"Great, let's go\"\n  |                               |\n  |====== Data Transfer ========|\n  |                               |\n```\n\nOnce connected, TCP provides:\n\n- **Reliability** — Every segment is acknowledged. If",
+   "tools": "",
+   "ttft": 0.07287168502807617,
+   "timings": {
+    "cache_n": 37,
+    "draft_n": 170,
+    "draft_n_accepted": 129,
+    "predicted_ms": 3552.289854,
+    "predicted_n": 300,
+    "predicted_per_second": 84.45256787313956,
+    "predicted_per_token_ms": 11.84096618,
+    "prompt_ms": 72.001693,
+    "prompt_n": 5,
+    "prompt_per_second": 69.44281157388896,
+    "prompt_per_token_ms": 14.400338600000001
+   }
+  },
+  {
+   "kind": "edit",
+   "text": "```python\nimport csv\ndef load(path):\n    \"\"\"Загружает список людей из CSV-файла по указанному пути.\"\"\"\n    rows = []\n    with open(path) as f:\n        for r in csv.DictReader(f):\n            rows.append({\"name\": r[\"name\"], \"age\": int(r[\"age\"]), \"city\": r[\"city\"]})\n    return rows\ndef average_age(rows):\n    \"\"\"Вычисляет средний возраст людей из списка.\"\"\"\n    total = 0\n    for r in rows:\n        total += r[\"age\"]\n    return total / len(rows)\ndef by_city(rows):\n    \"\"\"Группирует людей по городу и возвращает словарь город -> список людей.\"\"\"\n    out = {}\n    for r in rows:\n        out.setdefault(r[\"city\"], []).append(r)\n    return out\ndef oldest(rows):\n    \"\"\"Возвращает запись о самом старом человеке из списка.\"\"\"\n    best = None\n    for r in rows:\n        if best is None or r[\"age\"] > best[\"age\"]:\n            best = r\n    return best\n```",
+   "tools": "",
+   "ttft": 0.5703442096710205,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 126,
+    "draft_n_accepted": 120,
+    "predicted_ms": 2818.459199,
+    "predicted_n": 246,
+    "predicted_per_second": 87.28173183677157,
+    "predicted_per_token_ms": 11.457151215447155,
+    "prompt_ms": 569.345915,
+    "prompt_n": 213,
+    "prompt_per_second": 374.11351234512676,
+    "prompt_per_token_ms": 2.672985516431925
+   }
+  },
+  {
+   "kind": "edit",
+   "text": "```python\nimport csv\ndef load(path):\n    \"\"\"Загрузить список людей из CSV-файла по указанному пути.\"\"\"\n    rows = []\n    with open(path) as f:\n        for r in csv.DictReader(f):\n            rows.append({\"name\": r[\"name\"], \"age\": int(r[\"age\"]), \"city\": r[\"city\"]})\n    return rows\ndef average_age(rows):\n    \"\"\"Вычислить средний возраст людей в списке.\"\"\"\n    total = 0\n    for r in rows:\n        total += r[\"age\"]\n    return total / len(rows)\ndef by_city(rows):\n    \"\"\"Сгруппировать людей по городу в словарь.\"\"\"\n    out = {}\n    for r in rows:\n        out.setdefault(r[\"city\"], []).append(r)\n    return out\ndef oldest(rows):\n    \"\"\"Найти человека с максимальным возрастом в списке.\"\"\"\n    best = None\n    for r in rows:\n        if best is None or r[\"age\"] > best[\"age\"]:\n            best = r\n    return best\n```",
+   "tools": "",
+   "ttft": 0.04988527297973633,
+   "timings": {
+    "cache_n": 221,
+    "draft_n": 120,
+    "draft_n_accepted": 117,
+    "predicted_ms": 2375.287664,
+    "predicted_n": 237,
+    "predicted_per_second": 99.77738847887184,
+    "predicted_per_token_ms": 10.022310818565401,
+    "prompt_ms": 48.781823,
+    "prompt_n": 5,
+    "prompt_per_second": 102.49719449804078,
+    "prompt_per_token_ms": 9.756364600000001
+   }
+  },
+  {
+   "kind": "tool1",
+   "text": "",
+   "tools": "get_weather{\"city\": \"Казань\", \"unit\": \"c\"}",
+   "ttft": 0.9670188426971436,
+   "timings": {
+    "cache_n": 0,
+    "draft_n": 20,
+    "draft_n_accepted": 20,
+    "predicted_ms": 438.81253599999997,
+    "predicted_n": 40,
+    "predicted_per_second": 91.15509863191329,
+    "predicted_per_token_ms": 10.970313399999998,
+    "prompt_ms": 813.8011250000001,
+    "prompt_n": 254,
+    "prompt_per_second": 312.1155675472923,
+    "prompt_per_token_ms": 3.2039414370078743
+   },
+   "ok": true
+  },
+  {
+   "kind": "tool2",
+   "text": "",
+   "tools": "read_file{\"path\": \"/etc/hostname\"}",
+   "ttft": 0.2912013530731201,
+   "timings": {
+    "cache_n": 231,
+    "draft_n": 13,
+    "draft_n_accepted": 13,
+    "predicted_ms": 278.756179,
+    "predicted_n": 26,
+    "predicted_per_second": 93.27147506925758,
+    "predicted_per_token_ms": 10.7213915,
+    "prompt_ms": 164.799421,
+    "prompt_n": 18,
+    "prompt_per_second": 109.22368471185345,
+    "prompt_per_token_ms": 9.155523388888888
+   },
+   "ok": true
+  },
+  {
+   "kind": "agent30",
+   "text": "готово",
+   "tools": "",
+   "ttft": 13.234708070755005,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 2,
+    "draft_n_accepted": 1,
+    "predicted_ms": 56.150422999999996,
+    "predicted_n": 2,
+    "predicted_per_second": 35.61860967636878,
+    "predicted_per_token_ms": 28.075211499999998,
+    "prompt_ms": 13220.075785,
+    "prompt_n": 29116,
+    "prompt_per_second": 2202.4079493580603,
+    "prompt_per_token_ms": 0.4540484882882264
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "...",
+   "tools": "",
+   "ttft": 1.7853984832763672,
+   "timings": {
+    "cache_n": 29132,
+    "draft_n": 1,
+    "draft_n_accepted": 0,
+    "predicted_ms": 32.583214,
+    "predicted_n": 1,
+    "predicted_per_second": 30.690649485959245,
+    "predicted_per_token_ms": 32.583214,
+    "prompt_ms": 1769.956233,
+    "prompt_n": 2681,
+    "prompt_per_second": 1514.7267203640508,
+    "prompt_per_token_ms": 0.6601850925027976
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "1. **`map_experts`** — регистрирует страницы mapped-файла модели для GPU (через `pin_host`), чтобы ядра читали каждый эксперт прямо на месте, без копирования в VRAM. Проверяет, что модель влезает в RAM, что бэкенд умеет регистрировать хост-память, что каждый тензор выровнен и доступен по device-адресу. При любой неудаче откатывает уже зарегистрированные диапазоны (`give_back`) и возвращает `None` (переход на пулы).\n\n2. **`map_wanted`** — решает, нужен ли mapped-режим: `STRATA_MAP_EXPERTS=1`, нет активных LoRA и нет `STRATA_EXPERT_MB` (явный бюджет слотов).\n\n3. **`ExpertCache::new`** — обёртка над `new_in` без arena.\n\n4. **`",
+   "tools": "",
+   "ttft": 1.7052257061004639,
+   "timings": {
+    "cache_n": 31814,
+    "draft_n": 108,
+    "draft_n_accepted": 92,
+    "predicted_ms": 2287.909845,
+    "predicted_n": 200,
+    "predicted_per_second": 87.41603190225355,
+    "predicted_per_token_ms": 11.439549225,
+    "prompt_ms": 1687.901656,
+    "prompt_n": 2592,
+    "prompt_per_second": 1535.6344907810198,
+    "prompt_per_token_ms": 0.6511966265432099
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "1. **`ExpertCache::new_in`** (продолжение) — создаёт пулы (через arena или `alloc_pools`), инициализирует `LayerExperts` для каждого MoE-слоя (таблица expert→slot, `table_dev` на GPU, `on_card` атомы), загружает сохранённый routing-профиль, масштабирует `counts` к steady-state, заполняет пулы (`fill`) и запоминает полный размер.\n\n2. **`fill`** — заполняет пустые пулы самыми горячими экспертами (по убыванию `counts`). Сортирует все (layer, expert) пары, отбирает те, что влезают в слоты, запускает prefetch чтения с диска, затем копирует каждый эксперт в пул через `place`. Горячие 2/3 получают `Pages::Drop` (вытесняются из page cache), холодные ",
+   "tools": "",
+   "ttft": 1.7025070190429688,
+   "timings": {
+    "cache_n": 34606,
+    "draft_n": 112,
+    "draft_n_accepted": 88,
+    "predicted_ms": 2266.129524,
+    "predicted_n": 200,
+    "predicted_per_second": 88.25620860672393,
+    "predicted_per_token_ms": 11.33064762,
+    "prompt_ms": 1683.785279,
+    "prompt_n": 2633,
+    "prompt_per_second": 1563.738579282353,
+    "prompt_per_token_ms": 0.6394930797569313
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "1. **`fit_below`** (продолжение) — после вытеснения слотов для prefill-буфера возвращает пулы обратно к их `home`-размеру: сначала восстанавливает эксперта из host-копии (`restore_slot`), затем — с диска. Синхронизирует таблицы изменённых слоёв, логирует скорость вытеснения и возврата.\n\n2. **`coldest_slot`** — находит слот с наименьшей суммой `counts + 0.01 * long` в пуле `p` (жертва для вытеснения).\n\n3. **`evict_put`** — копирует один эксперт из пула в host-буфер (`Evicted`) через `dtoh_async`, регистрирует его в `at`-мапе. Возвращает `false`, если в host-буфере нет места.\n\n4. **`restore",
+   "tools": "",
+   "ttft": 1.7568087577819824,
+   "timings": {
+    "cache_n": 37438,
+    "draft_n": 112,
+    "draft_n_accepted": 88,
+    "predicted_ms": 2233.268263,
+    "predicted_n": 200,
+    "predicted_per_second": 89.55484807335034,
+    "predicted_per_token_ms": 11.166341315,
+    "prompt_ms": 1735.680673,
+    "prompt_n": 2720,
+    "prompt_per_second": 1567.1085369053942,
+    "prompt_per_token_ms": 0.6381178944852941
+   }
+  },
+  {
+   "kind": "turn",
+   "text": "1. **`mat_addrs`** — возвращает `(адрес, stride)` для gate/up/down матрицы слоя: из mapped-адресов или из пула.\n\n2. **`mapped`** — `true`, если эксперты читаются in-place из файла.\n\n3. **`mapped_bytes`** — суммарный размер всех экспертов в файле (mapped-режим), 0 с пулами.\n\n4. **`slot`** — номер слота эксперта `e` слоя `il` (или −1).\n\n5. **`resident`** — есть ли эксперт `e` слоя `il` на GPU.\n\n6. **`resident_count`** — число экспертов на GPU (mapped: все, иначе: сумма `owner.len()` по пулам).\n\n7. **`slot_bytes_total`** — суммарный объём пулов в байтах.\n\n8. **`total_experts`** —",
+   "tools": "",
+   "ttft": 1.8181712627410889,
+   "timings": {
+    "cache_n": 40358,
+    "draft_n": 107,
+    "draft_n_accepted": 92,
+    "predicted_ms": 2153.756986,
+    "predicted_n": 200,
+    "predicted_per_second": 92.86098724231834,
+    "predicted_per_token_ms": 10.768784929999999,
+    "prompt_ms": 1796.4975829999998,
+    "prompt_n": 2814,
+    "prompt_per_second": 1566.3811778142538,
+    "prompt_per_token_ms": 0.6384142085998578
+   }
+  },
+  {
+   "kind": "32k",
+   "text": "## Ответы на вопросы\n\n1. **Кодовое слово проекта «Север»** — **ЛАЗУРИТ-7391** (вставлено в раздел Benchmarks, в строке «Referenc…»).\n\n2. **Maintenance port узла K-17** — **48213** (вставлен в раздел Calibration, в строке «…writes them to `strata-<model>.json` in…»).\n\n---\n\n## О чём документ (5 предложений)\n\nДокумент представляет собой обширную техническую документацию проекта **RustingStrata** — движка для запуска GGUF-моделей на GPU через CUDA, Vulkan и HIP (ROCm), с поддержкой MoE-архитектур, MTP-черновиков и серверного режима. В нём описаны требования, известные проблемы и переменные окружения для AMD-карт (Vulkan и HIP), а также приведены подробные бенчмарки RustingStrata против llama.cpp на десятках моделей (Qwen3.6, Qwen4, DeepSeek-V4.1, GLM-5.3, Inkling 2, Kolibri, GigaChat",
+   "tools": "",
+   "ttft": 13.986467361450195,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 140,
+    "draft_n_accepted": 115,
+    "predicted_ms": 2889.608101,
+    "predicted_n": 256,
+    "predicted_per_second": 88.59332859407706,
+    "predicted_per_token_ms": 11.28753164453125,
+    "prompt_ms": 13970.532843,
+    "prompt_n": 31081,
+    "prompt_per_second": 2224.7540841345417,
+    "prompt_per_token_ms": 0.4494878814388212
+   },
+   "ok": true
+  },
+  {
+   "kind": "32k+turn",
+   "text": "Кодовое слово проекта «Север» — **ЛАЗУРИТ-7391**, maintenance port узла K-17 — **48213**.",
+   "tools": "",
+   "ttft": 0.2084200382232666,
+   "timings": {
+    "cache_n": 31350,
+    "draft_n": 20,
+    "draft_n_accepted": 19,
+    "predicted_ms": 417.09682300000003,
+    "predicted_n": 39,
+    "predicted_per_second": 93.50346933714236,
+    "predicted_per_token_ms": 10.694790333333334,
+    "prompt_ms": 192.51602300000002,
+    "prompt_n": 25,
+    "prompt_per_second": 129.85932085247782,
+    "prompt_per_token_ms": 7.7006409200000006
+   },
+   "ok": true
+  }
+ ]
+}

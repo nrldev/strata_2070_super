@@ -1,0 +1,64 @@
+{
+ "name": "base-d1",
+ "flags": [
+  "--ctx",
+  "262144",
+  "--kv",
+  "q4",
+  "--kv-host",
+  "all",
+  "--chunk",
+  "2048",
+  "--mtp",
+  "1"
+ ],
+ "env": {},
+ "peak": {
+  "vram_mib": 7481,
+  "VmRSS_mib": 27276,
+  "RssAnon_mib": 2199
+ },
+ "load_s": 8.014782905578613,
+ "runs": [
+  {
+   "kind": "230k",
+   "text": "**1) Кодовое слово проекта «Север»:** ЛАЗУРИТ-7391\n\n**2) Maintenance port узла K-17:** 48213\n\n---\n\n**Описание документа (5 предложений):**\n\nДокумент представляет собой полный набор технической документации проекта **RustingStrata** — движка для инференса LLM в формате GGUF, написанного на Rust, с поддержкой трёх GPU-бэкендов: CUDA (NVIDIA), Vulkan (AMD, Intel, NVIDIA) и экспериментального HIP/ROCm (AMD RDNA). В нём описаны все команды (`serve`, `bench`, `calibrate`, `generate`, `chat`, `perplexity`, `score`), флаги, переменные окружения, серверный API (OpenAI и Anthropic), хостинг для нескольких пользователей (ключи, TLS, systemd, Docker, лог использования), LoRA-адаптеры, обработка изображений и видео, RPC-режим для распределения слоёв между машинами, а также калибровка оптимальных параметров под конкретную машину. Отдельные разделы отведены под каждую поддерживаемую архитектуру модели (",
+   "tools": "",
+   "ttft": 387.8654239177704,
+   "timings": {
+    "cache_n": 13,
+    "draft_n": 141,
+    "draft_n_accepted": 114,
+    "predicted_ms": 4374.033088,
+    "predicted_n": 256,
+    "predicted_per_second": 58.527220725039015,
+    "predicted_per_token_ms": 17.08606675,
+    "prompt_ms": 387716.836706,
+    "prompt_n": 221661,
+    "prompt_per_second": 571.7084712730242,
+    "prompt_per_token_ms": 1.749143226395261
+   },
+   "ok": true
+  },
+  {
+   "kind": "230k+turn",
+   "text": "ЛАЗУРИТ-7391, порт 48213.",
+   "tools": "",
+   "ttft": 0.37651491165161133,
+   "timings": {
+    "cache_n": 221930,
+    "draft_n": 10,
+    "draft_n_accepted": 9,
+    "predicted_ms": 333.79960600000004,
+    "predicted_n": 19,
+    "predicted_per_second": 56.92037874963818,
+    "predicted_per_token_ms": 17.568400315789475,
+    "prompt_ms": 243.51187299999998,
+    "prompt_n": 25,
+    "prompt_per_second": 102.66439862667396,
+    "prompt_per_token_ms": 9.740474919999999
+   },
+   "ok": true
+  }
+ ]
+}
