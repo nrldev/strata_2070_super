@@ -32,6 +32,14 @@ const STAGE: usize = 16;
 /// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
 /// staged, 894/892 in place. The logits are bit-identical either way.
 static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+/// `STRATA_PF_CPU_ROWS=N[,CAP]` (with `--prefill-cpu`): the CPU's share of the experts outside VRAM is N / t for a chunk of
+/// t tokens, CAP (1/3) at most, instead of a share that follows the measured times: the same prompt then gives the same
+/// bits every time.
+static CPU_ROWS: std::sync::LazyLock<Option<(f64, f64)>> = std::sync::LazyLock::new(|| {
+    let v = std::env::var("STRATA_PF_CPU_ROWS").ok()?;
+    let (n, cap) = v.split_once(',').unwrap_or((&v, "0.333"));
+    Some((n.trim().parse().ok()?, cap.trim().parse().ok()?)).filter(|&(n, cap): &(f64, f64)| n > 0.0 && cap > 0.0 && cap <= 1.0)
+});
 static MTP_FILL_FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_MTP_FILL_FULL").is_some_and(|v| v == "1"));
 
 /// Number of staging sections rotated by the copy and compute pipeline.
@@ -807,6 +815,9 @@ impl GpuModel<'_> {
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        let steady = CPU_ROWS.filter(|_| cpu_enabled && fixed_cpu_frac.is_none());
+        if let Some((rows, cap)) = steady { self.cpu_frac = (rows / t as f64).min(cap); }
+        let adapts = fixed_cpu_frac.is_none() && steady.is_none();
         let early_enabled = rows.is_none() && g.beside_overlaps() && g.copy_beside_overlaps();
         let mut early_utilization = 1.0f64;
         let mut ahead = None;
@@ -1241,7 +1252,7 @@ impl GpuModel<'_> {
                     let wa = cache.mat_addrs(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                    let probe_cpu = cpu_enabled && fixed_cpu_frac.is_none() && self.cpu_unsampled >= 7;
+                    let probe_cpu = cpu_enabled && adapts && self.cpu_unsampled >= 7;
                     let cpu_experts = split_cpu_experts(&mut missed, &off, &early, cpu_frac, fixed_cpu_frac.is_some(), probe_cpu);
                     if cpu_enabled && fixed_cpu_frac.is_none() && (!missed.is_empty() || !cpu_experts.is_empty()) {
                         self.cpu_unsampled = if cpu_experts.is_empty() { self.cpu_unsampled + 1 } else { 0 };
@@ -1420,7 +1431,7 @@ impl GpuModel<'_> {
                     // The CPU experts run as a job of the current rayon pool (a `serve` load with the page's threads
                     // has its own), beside the host side of the staging copies below.
                     let m = self.m;
-                    let balance = cpu.is_some() && fixed_cpu_frac.is_none();
+                    let balance = cpu.is_some() && adapts;
                     let mut timer = if balance { g.device_timer()? } else { None };
                     let start = std::time::Instant::now();
                     let mut cpu_out = None;
