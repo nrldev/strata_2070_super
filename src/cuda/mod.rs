@@ -961,8 +961,10 @@ impl Gpu {
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
-        let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm {
+        // Turing with tensor cores runs the int8 GEMM on the s8 m8n8k16 mma (GEMMI_TC75), with the host side of the dp4a one.
+        let turing_i8 = (maj, min) == (7, 5) && !mma_fma && std::env::var("STRATA_TURING_I8").is_ok_and(|v| v != "0");
+        let dp4a_gemm = turing_i8 || mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        if turing_i8 { crate::say!("cuda device {device}: prefill GEMM on int8 tensor cores (m8n8k16)"); } else if dp4a_gemm {
             let attn = if pascal { "FP32 CUDA-core" } else { "f16x2" };
             crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" });
         }

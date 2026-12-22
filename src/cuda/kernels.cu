@@ -2020,7 +2020,28 @@ extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int c
     }
 }
 
-// int8 tensor-core mma (sm_80+). On Turing the int8 path is not built: gemm_raw uses the f16 GEMM there.
+// Turing has the s8 mma as m8n8k16: half of m16n8k16 (the same B, one of its two A registers, two of its four sums), and
+// four of them make m16n8k32. An RTX 2070 Super does 64e12 products a second this way and 16e12 with the f16 m16n8k8
+// (f32 sums run at half rate on GeForce Turing).
+#if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !MMA_FMA
+#define GEMMI_TC75 1
+__device__ __forceinline__ void mma_s8_8816(int& c0, int& c1, u32 a, u32 b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+}
+#define I2F_BIAS 0x4B400000
+__device__ __forceinline__ void mma_s8_16816_b(int* d, u32 a0, u32 a1, u32 b0) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};" : "=r"(d[0]), "=r"(d[1]) : "r"(a0), "r"(b0), "r"(I2F_BIAS));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};" : "=r"(d[2]), "=r"(d[3]) : "r"(a1), "r"(b0), "r"(I2F_BIAS));
+}
+__device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    mma_s8_16816_b(d, a0, a1, b0);
+    mma_s8_8816(d[0], d[1], a2, b1);
+    mma_s8_8816(d[2], d[3], a3, b1);
+}
+#else
+#define GEMMI_TC75 0
+#endif
+// int8 tensor-core mma (sm_80+).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8_16816(int* c, u32 a0, u32 a1, u32 b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -2118,7 +2139,10 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #else
 #define GEMMI_WMMA 0
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
+// GEMMI_ONE: one X tile in shared memory. Without cp.async (GEMMI_TC75) step kb + 1 is loaded into registers during step
+// kb's mma, as W is, and stored after it.
+#define GEMMI_ONE (GEMMI_DP4A || GEMMI_WMMA || GEMMI_TC75)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A || GEMMI_TC75
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
@@ -2127,7 +2151,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     // would separate all sixteen rows, but this body is fold-bound rather than fragment-read-bound, and the CUDA
     // tensor-core branch shares the layout.
     constexpr int P = 80, XM = SM ? 32 : BM;
-#if GEMMI_DP4A || GEMMI_WMMA
+#if GEMMI_ONE
     constexpr int NB = 1;
 #else
     constexpr int NB = 2;
@@ -2144,8 +2168,24 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     int xr_ = tid >> 1, xh = tid & 1;
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
+#if GEMMI_TC75
+    int4 xv0, xv1; float4 xf;
     auto ldx = [&](int kb) {
-#if GEMMI_DP4A || GEMMI_WMMA
+        xv0 = xv1 = make_int4(0, 0, 0, 0); xf = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (!xok) return;
+        xv0 = *(const int4*)(xp + kb * 64 + xh * 32); xv1 = *(const int4*)(xp + kb * 64 + xh * 32 + 16);
+        if (!xh) { float2 d = *(const float2*)(xp + cols + kb * 8); xf.x = d.x; xf.y = d.y; }
+        else if (QI<T>::MIN) xf = *(const float4*)(xp + cols + cols / 8 + kb * 16);
+    };
+    auto stx = [&]() {
+        if (SM && xr_ >= XM) return;
+        *(int4*)&xq[0][xr_ * P + xh * 32] = xv0; *(int4*)&xq[0][xr_ * P + xh * 32 + 16] = xv1;
+        if (!xh) *(float2*)&xd[0][xr_][0] = make_float2(xf.x, xf.y);
+        else if (QI<T>::MIN) *(float4*)&xsum[0][xr_][0] = xf;
+    };
+#else
+    auto ldx = [&](int kb) {
+#if GEMMI_ONE
         int b = 0;
 #else
         int b = kb & 1;
@@ -2157,6 +2197,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         else cp_async8(&xd[b][xr_][0], xp + cols + kb * 8, xok);
         cp_async_commit();
     };
+#endif
     // W: thread decodes the 16 weights (subs 2 wi, 2 wi + 1 of the step) of row wr_.
     int wr_ = tid >> 2, wi = tid & 3;
     const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
@@ -2192,14 +2233,20 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldx(0);
     ldw(0);
     stw();
+#if GEMMI_TC75
+    stx();
+#endif
     for (int kb = 0; kb < nk; kb++) {
-#if !GEMMI_DP4A && !GEMMI_WMMA
+#if !GEMMI_ONE
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
-#if GEMMI_DP4A || GEMMI_WMMA
+#if GEMMI_TC75
+        if (kb + 1 < nk) ldx(kb + 1);
+#endif
+#if GEMMI_ONE
         const int b = 0;
 #else
         const int b = kb & 1;
@@ -2389,6 +2436,9 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         }
         __syncthreads();
         if (kb + 1 < nk) stw();
+#if GEMMI_TC75
+        if (kb + 1 < nk) stx();
+#endif
 #endif
     }
 #if GEMMI_WMMA
@@ -2670,7 +2720,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
             }
 }
 
-#if GEMMI_DP4A
+#if GEMMI_DP4A || GEMMI_TC75
 #define GEMMIS_S 0
 #elif GEMMI_WMMA
 #define GEMMIS_S 0  // gemmi_qs has no int8 WMMA body yet
