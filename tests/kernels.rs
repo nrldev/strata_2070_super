@@ -1947,13 +1947,14 @@ fn q6_k_rows_off_a_word_match_reference() {
 fn int8_gemm_dense_matches_reference() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0] {
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q2_0, GgmlType::IQ4XS] {
             if !gpu.int8_gemm(ty) { eprintln!("{bk} {}: f16 path, int8_gemm false", ty.name()); continue; }
-            for cols in [640, 2560] {
+            for cols in [256, 640, 2048, 2560] {
                 if cols % ty.block_elems() != 0 || cols % 128 != 0 { continue; }
                 // 42 rows take the sm-sized tile (gemmis_*), 3600 the dense one (gemmi_*: 57 x 2 blocks >= 112);
-                // 130 positions are a full 128-position tile and a partial one.
-                for (rows, m) in [(42, 130), (3600, 130)] {
+                // 130 positions are a full 128-position tile and a partial one. 8193 rows leave Turing's gemm_i8 one row in
+                // its last block.
+                for (rows, m) in [(42, 130), (3600, 130), (8193, 257)] {
                     let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32 + 7);
                     let t = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
                     let b = gpu.alloc(t.data.len()).unwrap();
@@ -2276,7 +2277,7 @@ fn hc_up_mix_q_matches_gemv_then_hc_mix_q() {
             let lo = up(gpu, &xs(nt * rank + 3)[3..]);
             let xn = up(gpu, &xs(nt * hc * n + 7)[7..]);
             let (ob, qb) = (gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
-            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr()).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q"); break; }
+            if !gpu.hc_up_mix_q(&w, lo.addr(), xn.addr(), ob.addr(), n, hc, nt, qb.addr(), 0).unwrap() { eprintln!("SKIP: {bk} has no hc_up_mix_q"); break; }
             let (g, oa, qa) = (gpu.zeros::<f32>(nt * hc * n).unwrap(), gpu.zeros::<f32>(nt * n).unwrap(), gpu.zeros::<u8>(nt * q).unwrap());
             if nt == 1 { gpu.gemv(&w, lo.addr(), g.addr()).unwrap(); } else { gpu.gemvn(&w, lo.addr(), rank, g.addr(), hc * n, nt).unwrap(); }
             gpu.hc_mix_q(xn.addr(), g.addr(), oa.addr(), n, hc, nt, qa.addr()).unwrap();

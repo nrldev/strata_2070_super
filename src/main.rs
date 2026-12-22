@@ -3051,7 +3051,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 for &t in &ids[..n_chunk * n] { o.write_all(&t.to_le_bytes())?; }
             }
             let (mut nll, mut count, mut row) = (0f64, 0usize, Vec::new());
-            let first = n / 2;
+            // STRATA_PPL_TAIL=N: score only the last N tokens of each chunk, after a prefill of all the rest (a deep context
+            // in a short run). The file of --kld-base then has N rows a chunk instead of llama-perplexity's half.
+            let first = std::env::var("STRATA_PPL_TAIL").ok().and_then(|v| v.parse::<usize>().ok()).map_or(n / 2, |t| n - 1 - t.clamp(1, n - 2));
             for c in ids.chunks_exact(n).take(n_chunk) {
                 let mut logits = match (&mut ink, &mut r) {
                     (Some(im), _) => { im.reset(); im.prefill(&c[..=first]) }
