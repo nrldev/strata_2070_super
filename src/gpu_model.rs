@@ -1698,13 +1698,20 @@ impl<'a> GpuModel<'a> {
         // activation scratch the first prompt grows at the largest chunk (`lazy_scratch`, two buffers) and the prefill
         // buffers outside the slab (`pf_extras`, up to six). Each rounds up to a 2 MiB granule on HIP; on the other
         // backends that over-reserves a few MB.
-        let post_arena = if floor_on {
+        // STRATA_ARENA_LEAN=1 (CUDA): that sum is all the arena leaves on top of the margin. The floors of `held` are for
+        // a deep pass that copies a layer's cache for its attention; CUDA's prefill attention reads the cache in place,
+        // so they left ~2 GB of an 8 GB card unused (Qwen4-35B-A3B at --ctx 262144).
+        let lean = gpu.name() == "cuda" && std::env::var("STRATA_ARENA_LEAN").is_ok_and(|v| v != "0");
+        let stage_len = layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
+            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max()
+            .filter(|_| std::env::var_os("STRATA_HA_NO_STAGE").is_none());
+        let post_arena = if floor_on || lean {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
             qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
-        let held = (vram_margin + post_arena).max(1536 << 20).max(att_reserve);
+        let held = if lean { vram_margin + post_arena + 2 * stage_len.unwrap_or(0) } else { (vram_margin + post_arena).max(1536 << 20).max(att_reserve) };
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
             let d = &dm.cfg;
             let nattn = d.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
@@ -1866,9 +1873,8 @@ impl<'a> GpuModel<'a> {
         };
         // STRATA_KV_HOST: one layer's cache-sized VRAM buffer pair. Prefill copies a host layer's cache prefix into it
         // (a DMA copy, ~10x what the attention kernel reads from mapped memory) and runs the usual kernel on it.
-        let kv_stage = match layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
-            .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max() {
-            Some(b) if std::env::var_os("STRATA_HA_NO_STAGE").is_none() => match (gpu.alloc(b), gpu.alloc(b)) {
+        let kv_stage = match stage_len {
+            Some(b) => match (gpu.alloc(b), gpu.alloc(b)) {
                 (Ok(k), Ok(v)) => Some((k, v)),
                 _ => { crate::say!("host KV: no VRAM for the {} MB prefill staging, prefill reads the cache over PCIe", 2 * b >> 20); None }
             },
