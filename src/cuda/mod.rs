@@ -1258,7 +1258,7 @@ impl Gpu {
         }
         if self.turing_i8 && ty == GgmlType::Q8_0 && tiles == 0 && xrow == 0 && !sm && !batched && cols % 256 == 0 && y_stride % 2 == 0 && y % 8 == 0 {  // it writes pairs of floats
             let mut pl = self.planar.lock().unwrap();
-            let need = rows * cols / 8 * 9;
+            let need = Self::planar_bytes(rows * cols);
             if pl.as_ref().is_none_or(|b| b.len() < need) {
                 *pl = None;
                 self.check_floor(need)?;  // the widest dense matrix: 19 MB for 8192 x 2048
@@ -1283,13 +1283,18 @@ impl Gpu {
         Ok(())
     }
 
+    /// Bytes of `rows` rows of `cols` floats quantized by `quant_q8`: the int8 values and the scales.
+    fn q8_bytes(rows: usize, cols: usize) -> usize { rows * (cols + cols / 8 + cols / 4) }
+    /// Bytes of a Q8_0 matrix of `n` elements laid out by `q8_planar`.
+    fn planar_bytes(n: usize) -> usize { n / 8 * 9 }
+
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
     fn q8_x(&self, q8: &mut (CudaSlice<u8>, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !(self.int8_mma || self.dp4a_gemm) || !self.mmq_on(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
-        let need = n_x * (cols + cols / 8 + cols / 4);
+        let need = Self::q8_bytes(n_x, cols);
         if q8.0.len() < need {
             // With --vram-margin, the smaller buffer goes back to the stream's pool before the floor check and the
             // new allocation (which may reuse it in stream order): holding both while growing (a short prompt, then
@@ -2159,6 +2164,15 @@ impl Backend for Gpu {
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
         self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
+        Ok(())
+    }
+
+    fn reserve_gemm(&self, rows: usize, x_cols: usize, gate_cols: usize, dense: usize) -> anyhow::Result<()> {
+        if !(self.int8_mma || self.dp4a_gemm) { return Ok(()); }
+        let take = |n: usize| -> anyhow::Result<CudaSlice<u8>> { self.check_floor(n)?; Ok(self.stream.alloc_zeros::<u8>(n.max(1))?) };
+        *self.q8.lock().unwrap() = (take(Self::q8_bytes(rows, x_cols))?, None);
+        *self.moe_gate_q8.lock().unwrap() = Some((take(Self::q8_bytes(rows, gate_cols))?, None));
+        if self.turing_i8 { *self.planar.lock().unwrap() = Some(take(Self::planar_bytes(dense))?); }
         Ok(())
     }
 

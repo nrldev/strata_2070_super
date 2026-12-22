@@ -181,24 +181,33 @@ fn plan(m: &Model, chunk: usize) -> Plan {
 impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let p = plan(m, chunk);
-        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p, Scratch::beside(m, gpu, chunk)?)
     }
 
-    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+    /// The buffers beside the slab for chunks of up to `chunk` tokens: `ints`, `tiles`, `staging`.
+    pub fn beside(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<[Buf; 3]> {
+        let p = plan(m, chunk);
+        Ok([gpu.zeros::<i32>(p.ints)?, gpu.zeros::<u64>(p.tiles)?, gpu.zeros::<u8>(p.staging)?])
+    }
+    pub fn take_beside(self) -> [Buf; 3] { [self.ints, self.tiles, self.staging] }
+
+    /// `beside`: from `Scratch::beside` for at least `chunk` tokens. An arena load makes them once, for its largest
+    /// chunk, and hands them from one chunk size to the next: freed and made again, their VRAM could go to another program.
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf, beside: [Buf; 3]) -> anyhow::Result<Scratch> {
         let p = plan(m, chunk);
         anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        anyhow::ensure!(beside[0].len() >= 4 * p.ints && beside[1].len() >= 8 * p.tiles && beside[2].len() >= p.staging, "prefill buffers beside the slab: too small for {chunk} tokens");
         gpu.memset(&slab)?;
-        Scratch::from_plan(gpu, chunk, slab, p)
+        Scratch::from_plan(gpu, chunk, slab, p, beside)
     }
 
-    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan, [ints, tiles, staging]: [Buf; 3]) -> anyhow::Result<Scratch> {
         Ok(Scratch {
             chunk, lay: p.lay,
             slab,
             feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
             dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
-            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
-            staging: gpu.zeros::<u8>(p.staging)?,
+            ints, tiles, staging,
         })
     }
 

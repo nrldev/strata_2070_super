@@ -416,6 +416,10 @@ pub trait Backend: Send {
     /// y[m] (op) W x[m] for positions m < n, x and y rows `x_stride` / `y_stride` floats apart.
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
+    /// Make now the scratch the GEMMs otherwise grow with the prompt, for chunks of `rows` positions: `x_cols` columns in
+    /// the widest input, `gate_cols` in the routed experts' (`MOE_GATE_X`), `dense` elements in the largest dense Q8_0
+    /// matrix. After it a longer prompt takes no more device memory, whatever other programs left of it.
+    fn reserve_gemm(&self, _rows: usize, _x_cols: usize, _gate_cols: usize, _dense: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each

@@ -19,8 +19,13 @@ const LAZY_FIXED: usize = 32 << 20;
 /// (the hyper-connection read of Qwen4-35B-A3B takes its `hc_n * n_embd` = 8192 columns: 44 MiB at a 4096-token chunk),
 /// and the MoE gate's copy of the routed experts' input, `n_embd` columns.
 fn lazy_scratch(c: &crate::config::ModelConfig, chunk_rows: usize) -> usize {
-    let cols = [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0);
+    let cols = gemm_cols(c);
     LAZY_FIXED + (chunk_rows * cols * 11).div_ceil(8) + (chunk_rows * c.n_embd * 11).div_ceil(8)
+}
+
+/// Columns of the widest GEMM input.
+fn gemm_cols(c: &crate::config::ModelConfig) -> usize {
+    [c.n_embd, c.hc_n * c.n_embd, c.n_head * c.head_dim, c.n_ff, c.n_ff_exp, c.n_ff_shexp, c.ssm_d_inner].into_iter().max().unwrap_or(0)
 }
 
 /// Positions a slot's attention KV starts with when it grows on demand (`GpuModel::kv_need`).
@@ -259,6 +264,18 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
 }
 
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
+
+/// Elements of the largest dense Q8_0 matrix of `layers`.
+fn dense_q8(layers: &[Layer]) -> usize {
+    layers.iter().flat_map(|l| {
+        let mut ts: Vec<&GpuTensor> = l.hc.iter().flatten().flat_map(|r| [&r.down, &r.up]).chain(l.ple.iter().flat_map(|p| [&p.key, &p.value])).collect();
+        match &l.mixer {
+            Mixer::Delta { qkv, gate, out, .. } => ts.extend([qkv, gate, out]),
+            Mixer::Attn { q, k, v, gate, o, .. } => ts.extend([q, k, v, o].into_iter().chain(gate)),
+        }
+        ts
+    }).filter(|t| t.ty == GgmlType::Q8_0).map(|t| t.rows * t.cols).max().unwrap_or(0)
+}
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
 /// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
@@ -1705,8 +1722,12 @@ impl<'a> GpuModel<'a> {
         // backends that over-reserves a few MB.
         // STRATA_ARENA_LEAN=1 (CUDA): that sum is all the arena leaves on top of the margin. The floors of `held` are for
         // a deep pass that copies a layer's cache for its attention; CUDA's prefill attention reads the cache in place,
-        // so they left ~2 GB of an 8 GB card unused (Qwen4-35B-A3B at --ctx 262144).
-        let lean = gpu.name() == "cuda" && std::env::var("STRATA_ARENA_LEAN").is_ok_and(|v| v != "0");
+        // so they left ~2 GB of an 8 GB card unused (Qwen4-35B-A3B at --ctx 262144). What the first prompts would allocate
+        // (`lazy_scratch`, the saved state) is taken here instead of left free: a desktop that grew into it between the
+        // load and a long prompt made that prompt fail with CUDA_ERROR_OUT_OF_MEMORY.
+        let lean = auto.is_some() && c.is_moe() && m.loras.is_empty() && gpu.name() == "cuda" && std::env::var("STRATA_ARENA_LEAN").is_ok_and(|v| v != "0");
+        if lean { gpu.reserve_gemm(auto_cap, gemm_cols(c), c.n_embd, dense_q8(&layers))?; }
+        let lean_saved = if lean && ns == 1 { alloc_saved(&*gpu, &layers, false)? } else { vec![] };
         let stage_len = layers.iter().enumerate().filter(|(il, _)| *il < c.n_layer && crate::host_attn::on_host(*il))
             .filter_map(|(_, l)| match &l.mixer { Mixer::Attn { kc, .. } => kc.first().map(|b| b.len()), _ => None }).max()
             .filter(|_| std::env::var_os("STRATA_HA_NO_STAGE").is_none());
@@ -1714,7 +1735,7 @@ impl<'a> GpuModel<'a> {
             let (qsa, qsa_bufs) = if qsa_on {
                 (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
-            qsa + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
+            qsa + if lean { 0 } else { lazy_scratch(c, auto_cap) } + ((qsa_bufs + 2 + 6) << 21)
         } else { 0 };
         let held = if lean { vram_margin + post_arena + 2 * stage_len.unwrap_or(0) } else { (vram_margin + post_arena).max(1536 << 20).max(att_reserve) };
         let draft_reserve = m.draft_model.as_deref().map_or(0, |dm| {
@@ -1806,7 +1827,7 @@ impl<'a> GpuModel<'a> {
                 Some(a) => {
                     let base = (a.addr() + a.len() as u64 - pf_slab_rest as u64) & !15;
                     let view = Buf::new(base, (a.addr() + a.len() as u64 - base) as usize, a.clone());
-                    Some(prefill::Scratch::with_slab(m, &*gpu, pf_min, view)?)
+                    Some(prefill::Scratch::with_slab(m, &*gpu, pf_min, view, prefill::Scratch::beside(m, &*gpu, pf_max)?)?)
                 }
                 None => {
                     let big = if auto.is_some() { pf_min.max(4096.min(ctx)) } else { pf_min };
@@ -1837,7 +1858,7 @@ impl<'a> GpuModel<'a> {
         // at its first `save_state`).
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
         if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
-        let saved = std::mem::take(&mut seqs[0].saved);
+        let saved = if lean_saved.is_empty() { std::mem::take(&mut seqs[0].saved) } else { lean_saved };
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also
         // over the parts of a --device split.
@@ -2760,10 +2781,13 @@ impl<'a> GpuModel<'a> {
                 } else { chunk };
                 let need = prefill::Scratch::slab_bytes(q.m, chunk);
                 let base = end.saturating_sub(need as u64) & !15;
-                let prev = q.pf.take().map(|old| old.chunk);
+                let (prev, beside) = match q.pf.take() {
+                    Some(old) => (Some(old.chunk), old.take_beside()),
+                    None => (None, prefill::Scratch::beside(q.m, &*q.gpu, q.pf_auto.map_or(chunk, |a| a.max))?),
+                };
                 q.gpu.sync_freed()?;
                 let scratch = match pools_end <= base {
-                    true => prefill::Scratch::with_slab(q.m, &*q.gpu, chunk, Buf::new(base, (end - base) as usize, arena.clone())),
+                    true => prefill::Scratch::with_slab(q.m, &*q.gpu, chunk, Buf::new(base, (end - base) as usize, arena.clone()), beside.clone()),
                     false => Err(anyhow::anyhow!("prefill buffer: {chunk} tokens needs {} MB, the arena's free end holds {} MB", need >> 20, avail >> 20)),
                 };
                 let (scratch, built) = match scratch {
@@ -2785,7 +2809,7 @@ impl<'a> GpuModel<'a> {
                             if pools_end > base {
                                 return Err(e).with_context(|| format!("prefill buffer of {old} tokens: the pools cover the slab"));
                             }
-                            match prefill::Scratch::with_slab(q.m, &*q.gpu, old, Buf::new(base, (end - base) as usize, arena.clone())) {
+                            match prefill::Scratch::with_slab(q.m, &*q.gpu, old, Buf::new(base, (end - base) as usize, arena.clone()), beside) {
                                 Ok(s) => { crate::say!("prefill buffer: {e:#}; back to the {old} token buffer"); (s, false) }
                                 Err(e2) => return Err(e2).with_context(|| format!("prefill buffer of {old} tokens")),
                             }
