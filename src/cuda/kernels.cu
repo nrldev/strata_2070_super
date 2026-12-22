@@ -2741,6 +2741,130 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 ITYPES(DEF_GEMMI)
 #endif
 
+#if GEMMI_TC75
+// ---- the int8 GEMM of a dense Q8_0 matrix on Turing ----
+// gemmi_q8_0 waits for its weights each step: 34-byte blocks take ten 2-byte loads a thread, decoded where they arrive.
+// Here q8_planar first lays the matrix out as rows of int8 and then a scale per 32 weights (~0.1 ms for 8192 x 2048), and
+// gemm_i8 copies plain 16-byte pieces of both sides. RTX 2070 Super, 8192 positions, 4096 x 2048: 3.8 ms (gemm_q8_0 on
+// f16 13.0, gemmi_q8_0 8.3). A block holds 128 positions x 128 rows, one block a SM, a warp 32 x 64 outputs, K in steps
+// of 128; the loads of step kb + 1 are in flight during step kb's mma. They are unconditional (clamped rows): a select
+// after a load made the thread wait for it there, which cost a quarter of the speed. Sums run as in gemmi_q, a 32-deep
+// int32 mma result at a time.
+
+// Four 8 x 16-byte tiles from shared memory, tile i at rows 8 i .. 8 i + 7: lane l gives the address of row l and gets, of
+// each tile, the 4 bytes at row l >> 2, column 4 * (l & 3), the fragment m8n8k16 takes of either operand.
+__device__ __forceinline__ void ldm4_s8(u32* r, const signed char* p) {
+    unsigned a = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+extern "C" __global__ void q8_planar(const u8* w, signed char* out, int rows, int cols) {
+    size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x, nb = cols / 32;
+    if (b >= rows * nb) return;
+    const u16* p = (const u16*)(w + b * 34);
+    u32 v[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) v[i] = (u32)p[1 + 2 * i] | ((u32)p[2 + 2 * i] << 16);
+    float d = h2f(p[0]);
+    *(uint4*)(out + b * 32) = make_uint4(v[0], v[1], v[2], v[3]);
+    *(uint4*)(out + b * 32 + 16) = make_uint4(v[4], v[5], v[6], v[7]);
+    ((float*)(out + (size_t)rows * cols))[b] = d;
+}
+extern "C" __global__ void __launch_bounds__(256, 1) gemm_i8(const signed char* wq, const u8* xq, int nd, float* y, int y_stride, int rows, int cols, int act, float sc) {
+    constexpr int KD = 128, KH = KD / 32, P = KD + 16, BM = 128, BN = 128, WN = 64, NT = 256, N8 = WN / 8, GX = 8;
+    constexpr int NX = BM * KD / 16 / NT, NW = BN * KD / 16 / NT;  // 16-byte pieces of the X and W tiles a thread copies
+    __shared__ __align__(16) signed char xs[BM * P], ws[BN * P];
+    __shared__ __align__(16) float xd[BM][KH], wd[BN][KH];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    // Blocks run in the order of their index: GX tiles of W against all rows of X, then the next ones, so W stays in L2.
+    int gx = gridDim.x, gy = gridDim.y, li = blockIdx.y * gx + blockIdx.x, grp = li / (GX * gy), lj = li - grp * GX * gy;
+    int gw = min(GX, gx - grp * GX), by = lj / gw, bx = grp * GX + lj % gw;
+    int m0 = by * BM, n0 = bx * BN, cnt = min(BM, nd - m0), wm = warp / (BN / WN) * 32, wn = warp % (BN / WN) * WN;
+    size_t xrow = (size_t)cols + cols / 8 + cols / 4;
+    const u8* xb = xq + (size_t)m0 * xrow;
+    const signed char* wb = wq + (size_t)n0 * cols;
+    const float* wdb = (const float*)(wq + (size_t)rows * cols) + (size_t)n0 * (cols / 32);
+    int wcnt = min(BN, rows - n0);
+    int4 xv[NX], wv[NW]; __align__(16) float dv[KH];
+    // Scales: threads 0 .. 127 copy those of an X row, the other 128 those of a W row.
+    const float* dp = tid < BM ? (const float*)(xb + (size_t)min(tid, cnt - 1) * xrow + cols) : wdb + (size_t)min(tid - BM, wcnt - 1) * (cols / 32);
+    auto ld = [&](int kb) {
+#pragma unroll
+        for (int q = 0; q < NX; q++) {
+            int i = tid + q * NT, r = i / (KD / 16), c = i % (KD / 16) * 16;
+            xv[q] = *(const int4*)(xb + (size_t)min(r, cnt - 1) * xrow + kb * KD + c);
+        }
+#pragma unroll
+        for (int q = 0; q < NW; q++) {
+            int i = tid + q * NT, r = i / (KD / 16), c = i % (KD / 16) * 16;
+            wv[q] = *(const int4*)(wb + (size_t)min(r, wcnt - 1) * cols + kb * KD + c);
+        }
+#pragma unroll
+        for (int h = 0; h < KH; h += 4) *(float4*)(dv + h) = *(const float4*)(dp + kb * KH + h);
+    };
+    auto st = [&]() {
+#pragma unroll
+        for (int q = 0; q < NX; q++) { int i = tid + q * NT; *(int4*)(xs + i / (KD / 16) * P + i % (KD / 16) * 16) = xv[q]; }
+#pragma unroll
+        for (int q = 0; q < NW; q++) { int i = tid + q * NT; *(int4*)(ws + i / (KD / 16) * P + i % (KD / 16) * 16) = wv[q]; }
+        float* o = tid < BM ? xd[tid] : wd[tid - BM];
+#pragma unroll
+        for (int h = 0; h < KH; h++) o[h] = tid < BM ? __int_as_float(__float_as_int(dv[h]) & ~3) : dv[h];
+    };
+    float acc[4][N8][2] = {};
+    int nk = cols / KD;
+    ld(0);
+    st();
+    for (int kb = 0; kb < nk; kb++) {
+        __syncthreads();
+        if (kb + 1 < nk) ld(kb + 1);
+        if (wm < cnt)
+#pragma unroll
+            for (int h = 0; h < KH; h++) {
+                u32 a[2][4], b[2][N8]; float da[4], dz[4]; float2 db[N8];
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    ldm4_s8(a[j], xs + (wm + lane) * P + h * 32 + j * 16);
+#pragma unroll
+                    for (int n = 0; n < N8; n += 4) ldm4_s8(b[j] + n, ws + (wn + n * 8 + lane) * P + h * 32 + j * 16);
+                }
+                // c - BIAS and its product with da in one FMA: da keeps 22 bits of mantissa, so BIAS * da is exact.
+#pragma unroll
+                for (int i = 0; i < 4; i++) { da[i] = xd[wm + 8 * i + g][h]; dz[i] = -12582912.0f * da[i]; }
+#pragma unroll
+                for (int i = 0; i < N8; i++) db[i] = make_float2(wd[wn + 8 * i + 2 * t][h], wd[wn + 8 * i + 2 * t + 1][h]);
+#pragma unroll
+                for (int m = 0; m < 4; m++)
+#pragma unroll
+                    for (int n = 0; n < N8; n++) {
+                        int c0, c1;
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};" : "=r"(c0), "=r"(c1) : "r"(a[0][m]), "r"(b[0][n]), "r"(0x4B400000));
+                        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c0), "+r"(c1) : "r"(a[1][m]), "r"(b[1][n]));
+                        acc[m][n][0] = fmaf(fmaf(__int_as_float(c0), da[m], dz[m]), db[n].x, acc[m][n][0]);
+                        acc[m][n][1] = fmaf(fmaf(__int_as_float(c1), da[m], dz[m]), db[n].y, acc[m][n][1]);
+                    }
+            }
+        __syncthreads();
+        if (kb + 1 < nk) st();
+    }
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+        int r = wm + 8 * m + g;
+        if (r >= cnt) continue;
+        float* yr = y + (size_t)(m0 + r) * y_stride + n0 + wn + 2 * t;
+#pragma unroll
+        for (int n = 0; n < N8; n++) {
+            if (wn + 8 * n + 2 * t + 1 >= wcnt) {
+                if (wn + 8 * n + 2 * t < wcnt) { float v = acc[m][n][0] * sc; float& o = yr[8 * n]; o = act == 0 ? v : act == 1 ? silu(o) * v : o + v; }
+                continue;
+            }
+            float2 v = make_float2(acc[m][n][0] * sc, acc[m][n][1] * sc);
+            if (act != 0) { float2 o = *(float2*)(yr + 8 * n); v = act == 1 ? make_float2(silu(o.x) * v.x, silu(o.y) * v.y) : make_float2(o.x + v.x, o.y + v.y); }
+            *(float2*)(yr + 8 * n) = v;
+        }
+    }
+}
+#endif  // GEMMI_TC75
+
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 
 // ---- small-batch int8 GEMM (batched decode: at most 64 positions) ----

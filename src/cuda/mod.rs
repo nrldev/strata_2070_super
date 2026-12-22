@@ -149,6 +149,10 @@ pub struct Gpu {
     i8_gemm: bool,
     /// Pascal (sm_61) and TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
     dp4a_gemm: bool,
+    /// Turing with tensor cores: `gemmi_*` on the s8 m8n8k16 mma, dense Q8_0 matrices on `gemm_i8` (GEMMI_TC75).
+    turing_i8: bool,
+    /// The matrix `q8_planar` laid out for the `gemm_i8` after it.
+    planar: std::sync::Mutex<Option<CudaSlice<u8>>>,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
@@ -976,7 +980,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["q8_planar", "gemm_i8"].into_iter().filter(|_| turing_i8).map(String::from)).chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
             "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
@@ -1024,7 +1028,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, turing_i8, planar: std::sync::Mutex::new(None), dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1246,6 +1250,22 @@ impl Gpu {
             launch!(self, &kname("gemmd", ty),
                 cfg(((ks * rows.div_ceil(128)) as u32, 1), 256, (2 * pb * (xw + 32 + xw / 8 + xw / 4) + pb / 2 * (xw / 32) * 32) as u32),
                 wd, xq, nd as i32, pb as i32, ks as i32, slot + (GEMMD_SPLIT_ROWS / 128 * 4) as u64, slot, y, y_stride as i32, rows as i32, cols as i32, act, w_scale);
+            return Ok(());
+        }
+        if self.turing_i8 && ty == GgmlType::Q8_0 && tiles == 0 && xrow == 0 && !sm && !batched && cols % 256 == 0 {
+            let mut pl = self.planar.lock().unwrap();
+            let need = rows * cols / 8 * 9;
+            if pl.as_ref().is_none_or(|b| b.len() < need) {
+                *pl = None;
+                self.check_floor(need)?;  // the widest dense matrix: 19 MB for 8192 x 2048
+                *pl = Some(self.stream.alloc_zeros::<u8>(need)?);
+            }
+            let wq = self.ptr(pl.as_ref().unwrap());
+            pin();
+            launch!(self, "q8_planar", Self::grid(rows * cols / 32), wd, wq, rows as i32, cols as i32);
+            pin();
+            launch!(self, "gemm_i8", cfg((rows.div_ceil(128) as u32, nd.div_ceil(128) as u32), 256, 0),
+                wq, xq, nd as i32, y, y_stride as i32, rows as i32, cols as i32, act, w_scale);
             return Ok(());
         }
         pin();
@@ -1699,6 +1719,8 @@ impl Backend for Gpu {
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
+            turing_i8: self.turing_i8,
+            planar: std::sync::Mutex::new(None),
             q8,
             prefill_input: Default::default(),
             moe_gate_q8: Default::default(),

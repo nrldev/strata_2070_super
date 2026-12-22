@@ -4054,8 +4054,8 @@ impl<'a> GpuModel<'a> {
         match &hr.inject {
             Some(inj) if a.gemm => {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, if xq_done { crate::backend::SAME_X } else { 0 })?;
-                // a.xn is still the rows `down` quantized: HIP's int8 GEMM keeps them (CUDA's launches stay as they were).
-                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if g.name() == "hip" { crate::backend::SAME_X } else { 0 })?;
+                // a.xn is still the rows `down` quantized: an int8 GEMM keeps them (the f16 launches stay as they were).
+                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if g.name() == "hip" || g.int8_gemm(inj.ty) { crate::backend::SAME_X } else { 0 })?;
             }
             Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
             Some(inj) => {
