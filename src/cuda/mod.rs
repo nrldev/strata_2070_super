@@ -151,6 +151,8 @@ pub struct Gpu {
     dp4a_gemm: bool,
     /// Turing with tensor cores: `gemmi_*` on the s8 m8n8k16 mma, dense Q8_0 matrices on `gemm_i8` (GEMMI_TC75).
     turing_i8: bool,
+    /// Turing with tensor cores and a q4 K/V cache: QSA prefill through `qsa_score75`, `qsa_select75` and `attn_gather75`.
+    turing_qsa: bool,
     /// The matrix `q8_planar` laid out for the `gemm_i8` after it.
     planar: std::sync::Mutex<Option<CudaSlice<u8>>>,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
@@ -967,6 +969,7 @@ impl Gpu {
         let i8_gemm = int8_gemm_arch((maj, min));
         // Turing with tensor cores runs the int8 GEMM on the s8 m8n8k16 mma (GEMMI_TC75), with the host side of the dp4a one.
         let turing_i8 = (maj, min) == (7, 5) && !mma_fma && std::env::var("STRATA_TURING_I8").is_ok_and(|v| v != "0");
+        let turing_qsa = (maj, min) == (7, 5) && !mma_fma && kv_k_mode == 2 && kv_v_mode == 2 && std::env::var("STRATA_TURING_QSA").is_ok_and(|v| v != "0");
         let dp4a_gemm = turing_i8 || mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if turing_i8 { crate::say!("cuda device {device}: prefill GEMM on int8 tensor cores (m8n8k16)"); } else if dp4a_gemm {
             let attn = if pascal { "FP32 CUDA-core" } else { "f16x2" };
@@ -980,7 +983,8 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["q8_planar", "gemm_i8"].into_iter().filter(|_| turing_i8).map(String::from)).chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["q8_planar", "gemm_i8"].into_iter().filter(|_| turing_i8).map(String::from))
+            .chain(["qsa_score75", "qsa_select75", "attn_gather75"].into_iter().filter(|_| turing_qsa).map(String::from)).chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
             "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
@@ -1028,7 +1032,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, turing_i8, planar: std::sync::Mutex::new(None), dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, turing_i8, turing_qsa, planar: std::sync::Mutex::new(None), dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1720,6 +1724,7 @@ impl Backend for Gpu {
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             turing_i8: self.turing_i8,
+            turing_qsa: self.turing_qsa,
             planar: std::sync::Mutex::new(None),
             q8,
             prefill_input: Default::default(),
@@ -2683,6 +2688,36 @@ impl Backend for Gpu {
                         "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
         launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
+        Ok(())
+    }
+
+    fn has_qsa_tc(&self, nh: usize, nkv: usize, hd: usize) -> bool { self.turing_qsa && hd == 256 && nh == 8 * nkv }
+
+    fn qsa_pick(&self, q: u64, pool: u64, score: u64, len: usize, ids: u64, step: u64, pos: usize, t: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
+        // qsa_select75 keeps a thread's scores as 128-bit masks: 512 threads, 64K blocks.
+        anyhow::ensure!(nbs <= 1 << 16, "qsa_pick: {nbs} blocks, at most 65536");
+        let prof = crate::gpu_model::pf_prof::active();
+        let nb = ((pos + t) / 4).min(nbs);
+        let (stride, ist) = (nb.next_multiple_of(16), (top + 1).next_multiple_of(4));
+        let rows = len / 2 / stride / 16 * 16;
+        anyhow::ensure!(rows > 0, "qsa_pick: {len} bytes of scores for {nb} blocks");
+        let slice = nb.div_ceil(2 * self.sms).next_multiple_of(16).max(64);
+        for r0 in (0..t).step_by(rows) {
+            let n = rows.min(t - r0);
+            if prof { self.wait()?; }
+            let t0 = std::time::Instant::now();
+            launch!(self, "qsa_score75", cfg((nb.div_ceil(slice) as u32, n.div_ceil(128) as u32), 256, 0), q + (4 * r0 * 512) as u64, pool, score, step, r0 as i32, n as i32,
+                nbs as i32, stride as i32, top as i32, slice as i32);
+            if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
+            launch!(self, "qsa_select75", cfg((n as u32, 1), 512, 0), score, ids, step, r0 as i32, stride as i32, top as i32, ist as i32);
+        }
+        Ok(())
+    }
+
+    fn attn_prefill_sel(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, ids: u64, top: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(self.has_qsa_tc(nh, nkv, hd), "attn_prefill_sel: {nh} heads of {hd} on {nkv} K/V heads unsupported");
+        launch!(self, "attn_gather75", cfg(((t * nkv).div_ceil(8) as u32, 1), 256, 0), q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, ids,
+            (top + 1).next_multiple_of(4) as i32, top as i32);
         Ok(())
     }
 

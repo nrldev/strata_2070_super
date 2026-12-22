@@ -9879,6 +9879,246 @@ extern "C" __global__ void __launch_bounds__(1024) qsa_sel_write(const float* sc
 }
 #endif
 
+#if GEMMI_TC75 && K_MODE == 2 && V_MODE == 2
+// ---- QSA prefill on Turing's tensor cores (q4 K/V, head_dim 256, 8 query heads a K/V head) ----
+// The tile sweep (attn_prefill_t) costs more with every position before the chunk, the fp32 gather (attn_prefill_gather) a
+// flat but high price. Here a row's blocks are scored and picked into a list of block ids, and one warp a (token, K/V
+// head) runs the heads against 16 listed cells a step: every operand goes from global memory straight into mma registers,
+// so there are no tiles in shared memory and no barriers, and a step's loads are in flight during the step before it.
+// The order of the dims inside an mma's K is free (both operands take the same one): it is chosen so that a lane's
+// share of a row is contiguous. RTX 2070 Super, 8192 tokens, one layer: at position 8K 17 ms (sweep 127), at 57K 26 ms
+// (385), at 254K 70 ms.
+// q, K, V and the softmax weights are f16 and the sums f32, as in attn_prefill_t. The scores take f16 copies of the
+// indexer's queries and keys: 0.1% of the picked blocks differ from qsa_score's, all within rounding of the threshold.
+__device__ __forceinline__ void mma1688(float* c, u32 a0, u32 a1, u32 b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
+}
+// ---- scores ----
+// Warp w of a block scores a slice of the pool for its own 16 rows: scores as f16.
+extern "C" __global__ void __launch_bounds__(256, 1) qsa_score75(const float* q, const float* pool, u16* score, const int* step, int r0, int rows,
+                                                                 int nbs, int stride, int top, int slice) {
+    int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, r = blockIdx.y * 128 + (tid >> 5) * 16;
+    if (r >= rows) return;
+    int nb = min((step[0] + r0 + min(r + 16, rows)) / 4, nbs), b0 = blockIdx.x * slice, b1 = min(b0 + slice, nb);
+    if (nb <= top) return;
+    u32 a[4][16][2];
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const float4* p = (const float4*)(q + (size_t)min(r + g + 8 * i, rows - 1) * 512 + h * 128 + 32 * t);
+#pragma unroll
+            for (int j = 0; j < 8; j++) { float4 v = p[j]; a[h][2 * j][i] = h2pack(v.x, v.y); a[h][2 * j + 1][i] = h2pack(v.z, v.w); }
+        }
+    float4 nx[8];
+    auto ld = [&](int b) {
+        const float4* p = (const float4*)(pool + (size_t)min(b + g, nbs - 1) * 128 + 32 * t);
+#pragma unroll
+        for (int j = 0; j < 8; j++) nx[j] = p[j];
+    };
+    if (b0 < b1) ld(b0);
+    for (int b = b0; b < b1; b += 8) {
+        u32 k[16];
+#pragma unroll
+        for (int j = 0; j < 8; j++) { k[2 * j] = h2pack(nx[j].x, nx[j].y); k[2 * j + 1] = h2pack(nx[j].z, nx[j].w); }
+        if (b + 8 < b1) ld(b + 8);
+        float s[4] = {};
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float c[4] = {};
+#pragma unroll
+            for (int j = 0; j < 16; j++) mma1688(c, a[h][j][0], a[h][j][1], k[j]);
+#pragma unroll
+            for (int i = 0; i < 4; i++) s[i] += fmaxf(c[i], 0.0f);
+        }
+        constexpr float R = 0.08838834764831845f;  // 1 / sqrt(128)
+#pragma unroll
+        for (int i = 0; i < 2; i++)
+            if (r + g + 8 * i < rows) *(u32*)(score + (size_t)(r + g + 8 * i) * stride + b + 2 * t) = h2pack(s[2 * i] * R, s[2 * i + 1] * R);
+    }
+}
+// ---- selection ----
+constexpr int SEL_NT = 512;
+__device__ __forceinline__ int scan75(int v, int* tot, int* ws) {
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) ws[w] = x;
+    if (w == 0 && lane >= SEL_NT / 32) ws[lane] = 0;
+    __syncthreads();
+    if (w == 0) {
+        int s = ws[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffff, s, o); if (lane >= o) s += y; }
+        ws[lane] = s;
+    }
+    __syncthreads();
+    *tot = ws[SEL_NT / 32 - 1];
+    return x - v + (w ? ws[w - 1] : 0);
+}
+// Row r0 + blockIdx.x: the `top` best blocks (ties to the lower one) in ascending order, then the tail block. A row with at
+// most `top` complete blocks attends to every cell and has no list.
+extern "C" __global__ void __launch_bounds__(SEL_NT) qsa_select75(const u16* score, int* ids, const int* step, int r0, int stride, int top, int ist) {
+    int tid = threadIdx.x, r = blockIdx.x, nb = (step[0] + r0 + r + 1) / 4;
+    if (nb <= top) return;
+    const uint4* u = (const uint4*)(score + (size_t)r * stride);
+    ids += (size_t)(r0 + r) * ist;
+    __shared__ int hist[256], ws[32];
+    int cs = (nb + 8 * SEL_NT - 1) / (8 * SEL_NT), i0 = tid * cs, i1 = min(i0 + cs, (nb + 7) / 8);  // groups of 8 scores
+    int kk = top; u32 thr = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = tid; i < 256; i += SEL_NT) hist[i] = 0;
+        __syncthreads();
+        for (int i = i0; i < i1; i++) {
+            uint4 v = u[i]; u32 x[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                u32 s = (x[j >> 1] >> (16 * (j & 1))) & 0xffff;
+                if (i * 8 + j < nb && (pass == 0 || (s >> 8) == thr)) atomicAdd(&hist[pass ? s & 255 : s >> 8], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255, k = kk;
+            for (; bin > 0 && k > hist[bin]; bin--) k -= hist[bin];
+            ws[0] = bin; ws[1] = k;
+        }
+        __syncthreads();
+        thr = pass ? thr << 8 | ws[0] : ws[0]; kk = ws[1];
+        __syncthreads();
+    }
+    // A thread holds at most 64 scores (128 at 512K positions): bit masks of those above and equal to the threshold.
+    unsigned long long gt[2] = {}, eq[2] = {};
+    for (int i = i0; i < i1; i++) {
+        uint4 v = u[i]; u32 x[4] = {v.x, v.y, v.z, v.w};
+        u32 a = 0, e = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            u32 s = (x[j >> 1] >> (16 * (j & 1))) & 0xffff;
+            if (i * 8 + j < nb) { a |= (u32)(s > thr) << j; e |= (u32)(s == thr) << j; }
+        }
+        int o = (i - i0) * 8;
+        gt[o >> 6] |= (unsigned long long)a << (o & 63); eq[o >> 6] |= (unsigned long long)e << (o & 63);
+    }
+    int tg, te, ng = scan75(__popcll(gt[0]) + __popcll(gt[1]), &tg, ws), ne = scan75(__popcll(eq[0]) + __popcll(eq[1]), &te, ws);
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        unsigned long long m = gt[h] | eq[h];
+        while (m) {
+            int j = __ffsll(m) - 1; unsigned long long bit = 1ull << j; m ^= bit;
+            if (gt[h] & bit) ids[ng++ + min(ne, kk)] = (i0 * 8 + h * 64) + j;
+            else { if (ne < kk) ids[ng + ne] = (i0 * 8 + h * 64) + j; ne++; }
+        }
+    }
+    if (tid == 0) ids[top] = nb;
+}
+// ---- attention ----
+// Pairs of the q4 cache's values: x holds two of its nibbles at bits 0 and 16. 0x6400 | n is the f16 1024 + n, minus 1032 is n - 8 exactly, and the
+// product with the scale rounds once, as ldkv's f2h((float)q * d).
+__device__ __forceinline__ u32 q4h2(u32 x, u32 d) {
+    u32 r;
+    x = (x & 0x000F000Fu) | 0x64006400u;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(x), "r"(0x64086408u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(r), "r"(d));
+    return r;
+}
+// One warp a (token, K/V head): its 8 query heads against 16 cells a step.
+extern "C" __global__ void __launch_bounds__(256, 1) attn_gather75(const float* q, const u8* kc, const u8* vc, const float* qg, float* out, const int* step,
+                                                                   int T, int nh, int nkv, float scale, const int* ids, int ist, int top) {
+    constexpr int HD = 256, G = 8, ROW = HD / 2 + HD / 16;
+    int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, job = blockIdx.x * 8 + (tid >> 5), qi = job / nkv, kvh = job % nkv;
+    if (qi >= T) return;
+    int pos = step[0] + qi, nb = (pos + 1) / 4; bool dense = nb <= top;
+    int n = dense ? pos + 1 : 4 * top + pos + 1 - 4 * nb;
+    const int4* il = (const int4*)(ids + (size_t)qi * ist);
+    // Q^T: head g, dims 64 t + 8 w + i and + 4 (nibbles i and i + 4 of a word of the cache).
+    u32 b[32];
+    {
+        const float4* p = (const float4*)(q + ((size_t)qi * nh + kvh * G + g) * HD + 64 * t);
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            float4 lo = p[2 * w], hi = p[2 * w + 1];
+            b[4 * w] = h2pack(lo.x * scale, hi.x * scale); b[4 * w + 1] = h2pack(lo.y * scale, hi.y * scale);
+            b[4 * w + 2] = h2pack(lo.z * scale, hi.z * scale); b[4 * w + 3] = h2pack(lo.w * scale, hi.w * scale);
+        }
+    }
+    struct St { uint4 k[2][2], v[4]; u32 kd[2]; u16 vd[4]; };
+    auto ld = [&](int c0, St& s) {
+        int o = c0 >> 2; int4 id = dense ? make_int4(o, o + 1, o + 2, o + 3) : il[o >> 2];
+        // Cells past the last one read the row of `pos`; their scores are masked.
+        auto cell = [&](int b2, int c) { int x = b2 == 0 ? (c & 4 ? id.y : id.x) : (c & 4 ? id.w : id.z); return c0 + 8 * b2 + c < n ? 4 * x + (c & 3) : pos; };
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const u8* p = kc + ((size_t)cell(i, g) * nkv + kvh) * ROW;
+            s.k[i][0] = ((const uint4*)(p + 32 * t))[0]; s.k[i][1] = ((const uint4*)(p + 32 * t))[1]; s.kd[i] = *(const u32*)(p + HD / 2 + 4 * t);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const u8* p = vc + ((size_t)cell(i >> 1, 2 * t + (i & 1)) * nkv + kvh) * ROW;
+            s.v[i] = *(const uint4*)(p + 16 * g); s.vd[i] = *(const u16*)(p + HD / 2 + 2 * g);
+        }
+    };
+    float acc[16][4] = {}, m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    St nx; ld(0, nx);
+    for (int c0 = 0; c0 < n; c0 += 16) {
+        St s = nx;
+        if (c0 + 16 < n) ld(c0 + 16, nx);
+        float c[4] = {};
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            u32 x0 = (&s.k[0][w >> 2].x)[w & 3], x1 = (&s.k[1][w >> 2].x)[w & 3];
+            u32 d0 = w < 4 ? (s.kd[0] & 0xffff) * 0x10001u : (s.kd[0] >> 16) * 0x10001u, d1 = w < 4 ? (s.kd[1] & 0xffff) * 0x10001u : (s.kd[1] >> 16) * 0x10001u;
+#pragma unroll
+            for (int i = 0; i < 4; i++) mma1688(c, q4h2(x0 >> (4 * i), d0), q4h2(x1 >> (4 * i), d1), b[4 * w + i]);
+        }
+        if (c0 + g >= n) c[0] = c[1] = -INFINITY;
+        if (c0 + g + 8 >= n) c[2] = c[3] = -INFINITY;
+        float x0 = fmaxf(m0, fmaxf(c[0], c[2])), x1 = fmaxf(m1, fmaxf(c[1], c[3]));
+#pragma unroll
+        for (int o = 4; o < 32; o <<= 1) { x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, o)); x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, o)); }
+        if (__any_sync(0xffffffff, x0 > m0 || x1 > m1)) {
+            float r0 = expf(m0 - x0), r1 = expf(m1 - x1);  // 0 at the first step
+            m0 = x0; m1 = x1; l0 *= r0; l1 *= r1;
+#pragma unroll
+            for (int j = 0; j < 16; j++) { acc[j][0] *= r0; acc[j][1] *= r1; acc[j][2] *= r0; acc[j][3] *= r1; }
+        }
+        c[0] = expf(c[0] - m0); c[1] = expf(c[1] - m1); c[2] = expf(c[2] - m0); c[3] = expf(c[3] - m1);
+        l0 += c[0] + c[2]; l1 += c[1] + c[3];
+        // From (cells g and g + 8, heads 2t and 2t + 1) to (head g, cells 2t, 2t + 1 and + 8).
+        u32 p0 = h2pack(c[0], c[1]), p1 = h2pack(c[2], c[3]), sel = g & 1 ? 0x7632 : 0x5410;
+        int s0 = 8 * t + (g >> 1), s1 = s0 + 4;
+        u32 b0 = __byte_perm(__shfl_sync(0xffffffff, p0, s0), __shfl_sync(0xffffffff, p0, s1), sel);
+        u32 b1 = __byte_perm(__shfl_sync(0xffffffff, p1, s0), __shfl_sync(0xffffffff, p1, s1), sel);
+        u32 dA = s.vd[0] | (u32)s.vd[1] << 16, dB = s.vd[2] | (u32)s.vd[3] << 16;
+#pragma unroll
+        for (int h = 0; h < 8; h++) {
+            int w = h >> 1; u32 ps = h & 1 ? 0x7632 : 0x5410;  // nibbles 4 h' .. of two cells side by side
+            u32 xA = __byte_perm((&s.v[0].x)[w], (&s.v[1].x)[w], ps), xB = __byte_perm((&s.v[2].x)[w], (&s.v[3].x)[w], ps);
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                mma1688(acc[2 * h + i], q4h2(xA >> (8 * i), dA), q4h2(xA >> (8 * i + 4), dA), b0);
+                mma1688(acc[2 * h + i], q4h2(xB >> (8 * i), dB), q4h2(xB >> (8 * i + 4), dB), b1);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) { l0 += __shfl_xor_sync(0xffffffff, l0, o); l1 += __shfl_xor_sync(0xffffffff, l1, o); }
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+        size_t hh = (size_t)qi * nh + kvh * G + 2 * t + e; float inv = e ? 1.0f / l1 : 1.0f / l0;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            float4 gt = qg ? *(const float4*)(qg + hh * 2 * HD + HD + 32 * g + 4 * w) : make_float4(0, 0, 0, 0);
+            float4 o = make_float4(acc[2 * w][e], acc[2 * w][2 + e], acc[2 * w + 1][e], acc[2 * w + 1][2 + e]);
+            if (qg) { o.x *= sigmoid(gt.x); o.y *= sigmoid(gt.y); o.z *= sigmoid(gt.z); o.w *= sigmoid(gt.w); }
+            *(float4*)(out + hh * HD + 32 * g + 4 * w) = make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
+        }
+    }
+}
+#endif
+
 // ---- CPU decode attention over a host-RAM KV cache (src/host_attn.rs), through a mapped mailbox ----
 // ha_post copies the queries and positions into mapped memory, then raises the request (word 0) with a fresh
 // sequence number and the layer's context address (words 4-5). The CPU worker spins on it, computes, writes the

@@ -1084,6 +1084,9 @@ impl GpuModel<'_> {
                     // the mask path as the default A/B side).
                     // A layer the gather kernel has no variant for, or with a sink or window, keeps the mask.
                     let gather = gather && sink.is_none() && win == 0 && crate::cuda::attn_prefill_gather_fits(nh, nkv, hd);
+                    // `tc`: the block ids of `qsa_pick` and `attn_prefill_sel`; `QsaBufs::mask` has no room for masks then.
+                    let tc = qsa.is_some() && self.qsa.as_ref().is_some_and(|b| b.tc);
+                    anyhow::ensure!(!tc || rows.is_none() && win == 0 && sink.is_none(), "QSA tensor-core prefill: batched rows, a K/V window or an attention sink");
                     let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
@@ -1097,7 +1100,8 @@ impl GpuModel<'_> {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 self.rope_chunk(iqn, dq, t, super::QSA_H, rope)?;
                                 pp.mark(&**g, pf_prof::QSA_IDX)?;
-                                for r0 in (0..t).step_by(super::QSA_ROWS) {
+                                if tc { g.qsa_pick(iqn, a.pool[self.cur].addr(), b.score.addr(), b.score.len(), b.mask.addr(), step, self.pos, t, b.nbs, b.top)?; }
+                                for r0 in (0..if tc { 0 } else { t }).step_by(super::QSA_ROWS) {
                                     let rows = super::QSA_ROWS.min(t - r0);
                                     if gather {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
@@ -1108,7 +1112,7 @@ impl GpuModel<'_> {
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
-                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                                if tc { (0, 0, (0, 0)) } else if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
                             } else { pp.mark(&**g, pf_prof::QSA_IDX)?; (0, 0, (0, 0)) }
                         }
                         _ => (0, 0, (0, 0)),
@@ -1124,7 +1128,9 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    if qsel.0 != 0 {
+                    if let Some(b) = self.qsa.as_ref().filter(|_| tc) {
+                        g.attn_prefill_sel(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), b.mask.addr(), b.top)?;
+                    } else if qsel.0 != 0 {
                         // `gather` held for this layer; a batch step keeps the mask path (its KV lives in the per-row
                         // table, not this slot's cache, and rows never take the gather gate).
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,

@@ -170,7 +170,8 @@ struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: V
 /// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
 /// and their copy at `save_state`, block scores (rows of `nbs`), cell lists (rows of `sst`: decode rows 0 .. `TMAX`,
 /// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`), prefill masks (rows of `mw` words).
-struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
+/// `tc`: prefill runs `qsa_pick` and `attn_prefill_sel`, and `mask` holds the block ids of the chunk instead.
+struct QsaBufs { ring: Vec<Buf>, saved: Vec<Buf>, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize, tc: bool }
 
 /// Cache of the K/V blocks decode reads from host memory (`STRATA_KVC=1`, kernels `kvc_*`), in the staging buffers of
 /// `kv_stage`: `slots` blocks for each of the QSA layers in `layers`. `state`: `Kvc::words` words a layer. `from`: the first
@@ -1687,7 +1688,11 @@ impl<'a> GpuModel<'a> {
         let pf_slab_rest = prefill::Scratch::slab_bytes(m, pf_min);
         let auto_cap = auto.map_or(ctx, |(_, cap)| if cap == 0 { ctx } else { cap.min(ctx) });
         let qsa_rows = auto_cap.max(pf_min).next_multiple_of(64);
-        let qsa_reserve = if qsa_on {
+        // One slot whose K/V does not grow has neither a sliding window nor batched rows: the cases that need the masks.
+        let qsa_tc = qsa_on && ns == 1 && !grow && ctx / QSA_POOL <= 1 << 16 && c.idx_top_k % (4 * QSA_POOL) == 0 && gpu.has_qsa_tc(c.n_head, c.n_head_kv, c.head_dim);
+        let qsa_reserve = if qsa_tc {
+            4 * TMAX * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (c.idx_top_k / QSA_POOL + 4)
+        } else if qsa_on {
             4 * qsa_rows * (c.idx_top_k + QSA_POOL + 1) + 4 * qsa_rows * (ctx / QSA_POOL + 1).div_ceil(32)
         } else { 0 };
         let att_reserve = 2 * ctx * c.n_head_kv * c.head_dim * 2 + (768 << 20) + qsa_reserve + (384 << 20) + (384 << 20);
@@ -1822,10 +1827,11 @@ impl<'a> GpuModel<'a> {
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
             let rows = pf_rows.next_multiple_of(64);
             // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
-            let sel_rows = TMAX.max(pf_rows);
+            let sel_rows = if qsa_tc { TMAX } else { TMAX.max(pf_rows) };
+            let mask = if qsa_tc { rows * (top + 4) } else { rows * mw };
             let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
             Some(QsaBufs { ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
-                           sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
+                           sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>(mask.max(1))?, top, nbs, sst, mw, tc: qsa_tc })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).

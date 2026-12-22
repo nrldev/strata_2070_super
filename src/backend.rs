@@ -835,6 +835,19 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
+    /// Whether prefill runs QSA attention through `qsa_pick` and `attn_prefill_sel` for `nh` heads of `hd` on `nkv` K/V heads.
+    fn has_qsa_tc(&self, _nh: usize, _nkv: usize, _hd: usize) -> bool { false }
+    /// The blocks `qsa_select` picks for the `t` rows from position `pos` (= step[0]), as block ids: row r of `ids`
+    /// (`top` + 1 ints, rounded up to 4) holds `top` ids in ascending order, then the row's tail block. A row with at most `top`
+    /// complete blocks is left as it was: `attn_prefill_sel` attends all its cells. `score`: scratch of `len` bytes.
+    fn qsa_pick(&self, _q: u64, _pool: u64, _score: u64, _len: usize, _ids: u64, _step: u64, _pos: usize, _t: usize, _nbs: usize, _top: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: qsa_pick not implemented", self.name())
+    }
+    /// Prefill attention of each row over the blocks `qsa_pick` wrote; arguments as `attn_prefill_gather`.
+    fn attn_prefill_sel(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize,
+                        _hd: usize, _scale: f32, _ids: u64, _top: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: attn_prefill_sel not implemented", self.name())
+    }
     /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
     /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
