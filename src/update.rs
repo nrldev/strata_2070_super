@@ -71,6 +71,8 @@ pub fn notice() {
 /// until the next update: Windows cannot delete a running exe, but it can rename it.
 pub fn run(check: bool) -> anyhow::Result<()> {
     let have = env!("CARGO_PKG_VERSION");
+    // A modified build (`1.8.7+2070super`): the newest release would replace it and drop its changes.
+    if have.contains('+') { bail!("{have} is a modified build, and a release would replace it: update it from its own source"); }
     let (tag, asset) = latest(Duration::from_secs(60))?;
     if !newer(&tag, have) {
         crate::say!("RustingStrata {have} is the newest release");
@@ -132,6 +134,8 @@ mod tests {
         assert!(!newer("v1.3.4", "1.3.4"));
         assert!(!newer("v1.3.3", "1.3.4"));
         assert!(!newer("nightly", "1.3.4"));
+        // A modified build is never told to install a release over itself.
+        assert!(!newer("v1.8.8", "1.8.7+2070super"));
     }
 
     #[test]
